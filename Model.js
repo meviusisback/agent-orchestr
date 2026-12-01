@@ -152,6 +152,7 @@ function agentDisplayName(agent) {
 
 function agentIconPath(agent) {
   var a = String(agent || "").toLowerCase()
+  // Pi runs as the OMP CLI, so it shares the OMP mark.
   if (a === "pi") return "assets/icons/omp.svg"
   var known = ["omp", "hermes", "herdr", "claude", "codex", "opencode", "grok"]
   if (known.indexOf(a) >= 0) {

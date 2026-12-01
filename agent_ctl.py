@@ -63,6 +63,12 @@ HERMES_HOME_ENV = "HERMES_HOME"
 T3_HOME_ENV = "T3CODE_HOME"
 T3_RECENT_COMPLETED_SEC = 1800
 T3_MAX_CARDS = 32
+# The DB grows with T3's own transcript history (a live install runs ~300 MB),
+# so the FILE is not capped; a single row is. Real turn-item payloads on a live
+# install peak around 550 KiB (message text the panel never shows in full), so
+# 4 MiB leaves ~7x headroom while keeping one hostile row from allocating
+# hundreds of megabytes inside a UI tick.
+T3_MAX_ROW_BYTES = 4 * 1024 * 1024
 
 
 class ConfinedFileError(Exception):
@@ -1681,7 +1687,7 @@ def focus_hypr_window(client: Dict[str, Any]) -> bool:
     if not client:
         return False
     env = get_hypr_env()
-    ws = client.get("workspace", {})
+    ws = client.get("workspace") or {}
     ws_id = ws.get("id")
     addr = client.get("address")
 
@@ -4757,7 +4763,15 @@ def is_t3_process(cmd: str, argv: Optional[List[str]] = None) -> bool:
     if exe_name.startswith("t3-code") and exe_name.endswith(".appimage"):
         return True
     lowered = text.lower()
-    if any(marker in lowered for marker in ("com.t3tools.t3code", ".mount_t3-cod", "/t3code/t3code", "user-data-dir=")):
+    if "user-data-dir=" in lowered:
+        # Only a real T3 executable may claim a --user-data-dir profile: bare
+        # substring matching made `/usr/lib/electron/electron
+        # --user-data-dir=.../t3code` and `code --user-data-dir=/tmp/t3code-x`
+        # look like T3, and a false *server* match diverts their agent
+        # descendants into the T3 bucket.
+        if exe_name in ("t3code", "t3-code", "t3-code.appimage") or exe_name.startswith("t3-code"):
+            return True
+    if any(marker in lowered for marker in ("com.t3tools.t3code", ".mount_t3-cod", "/t3code/t3code")):
         if "t3code" in lowered or "t3-cod" in lowered:
             return True
     if ("apps/server/dist/bin.mjs" in lowered or "apps/server/dist/process-launcher.mjs" in lowered) and (
@@ -4780,14 +4794,16 @@ def is_t3_server_process(cmd: str, argv: Optional[List[str]] = None) -> bool:
 
 
 def find_t3_hypr_window(clients: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Return the Hyprland window for T3 Code, if one is open."""
+    """Return the Hyprland window for T3 Code, if one is open.
+
+    Matched on class only. A title prefix is not identity: a Firefox window
+    opened on "T3 Code documentation" or a Ghostty window titled "T3 Code
+    (Beta)" reported the same initialTitle and would have been focused as T3.
+    """
     for c in clients:
         cls = (c.get("class") or "").lower()
         init_cls = (c.get("initialClass") or "").lower()
-        init_title = (c.get("initialTitle") or "").lower()
         if cls in ("com.t3tools.t3code", "t3code", "t3-code") or init_cls in ("com.t3tools.t3code", "t3code", "t3-code"):
-            return c
-        if init_title.startswith("t3 code"):
             return c
     return None
 
@@ -4910,6 +4926,16 @@ def normalize_t3_provider(provider: Any, driver: Any = None) -> Tuple[str, str]:
     return "agent", "Agent"
 
 
+def _t3_text(value: Any) -> str:
+    """Coerce an agent-written payload field to display text.
+
+    Payload leaves are untrusted JSON: a number or object where a string is
+    expected must degrade to "", not raise AttributeError on .strip() and take
+    the whole card down with it.
+    """
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _t3_waiting_detail(req_row: Optional[Dict[str, Any]], waiting_items: List[Dict[str, Any]]) -> str:
     """Build a concise waiting prompt detail line from T3 runtime request / turn item."""
     for item in waiting_items:
@@ -4919,7 +4945,7 @@ def _t3_waiting_detail(req_row: Optional[Dict[str, Any]], waiting_items: List[Di
             questions = payload.get("questions")
             if isinstance(questions, list) and questions:
                 q0 = questions[0] if isinstance(questions[0], dict) else {}
-                header = (q0.get("header") or "").strip()
+                header = _t3_text(q0.get("header"))
                 qtext = extract_first_line(str(q0.get("question") or ""), 120)
                 if header and qtext:
                     return f"{header}: {qtext}"
@@ -4929,12 +4955,12 @@ def _t3_waiting_detail(req_row: Optional[Dict[str, Any]], waiting_items: List[Di
                     return f"Input needed: {header}"
             return "Waiting for your input"
         if itype == "secret_request":
-            label = (payload.get("label") or payload.get("title") or "").strip()
+            label = _t3_text(payload.get("label")) or _t3_text(payload.get("title"))
             return f"Secret required: {label}" if label else "Waiting for secret"
         if itype == "link_request":
-            title = (payload.get("title") or "").strip()
+            title = _t3_text(payload.get("title"))
             return title or "Waiting to link environment"
-        title = (payload.get("title") or "").strip()
+        title = _t3_text(payload.get("title"))
         if title:
             return title
 
@@ -4954,7 +4980,7 @@ def _t3_working_detail(run_status: str, running_items: List[Dict[str, Any]]) -> 
     for item in running_items:
         itype = (item.get("type") or "").lower()
         payload = _safe_json_dict(item.get("payload_json"))
-        title = (payload.get("title") or "").strip()
+        title = _t3_text(payload.get("title"))
         if itype == "command_execution":
             if title and title.lower() not in ("ran command", "command", "run command"):
                 return title
@@ -5004,16 +5030,16 @@ def _t3_completed_detail(cur: sqlite3.Cursor, thread_id: str, run_id: Optional[s
     try:
         if run_id:
             row = cur.execute(
-                "SELECT payload_json FROM orchestration_v2_projection_turn_items "
-                "WHERE thread_id = ? AND run_id = ? AND type = 'assistant_message' "
-                "ORDER BY ordinal DESC LIMIT 1;",
+                ("SELECT substr(payload_json, 1, %d) AS payload_json FROM orchestration_v2_projection_turn_items "
+                 "WHERE thread_id = ? AND run_id = ? AND type = 'assistant_message' "
+                 "ORDER BY ordinal DESC LIMIT 1;") % T3_MAX_ROW_BYTES,
                 (thread_id, run_id),
             ).fetchone()
         else:
             row = cur.execute(
-                "SELECT payload_json FROM orchestration_v2_projection_turn_items "
-                "WHERE thread_id = ? AND type = 'assistant_message' "
-                "ORDER BY ordinal DESC LIMIT 1;",
+                ("SELECT substr(payload_json, 1, %d) AS payload_json FROM orchestration_v2_projection_turn_items "
+                 "WHERE thread_id = ? AND type = 'assistant_message' "
+                 "ORDER BY ordinal DESC LIMIT 1;") % T3_MAX_ROW_BYTES,
                 (thread_id,),
             ).fetchone()
         if row:
@@ -5033,9 +5059,9 @@ def _t3_error_detail(cur: sqlite3.Cursor, thread_id: str, run_id: Optional[str],
     try:
         if run_id:
             row = cur.execute(
-                "SELECT payload_json FROM orchestration_v2_projection_turn_items "
-                "WHERE thread_id = ? AND run_id = ? AND type = 'error' "
-                "ORDER BY ordinal DESC LIMIT 1;",
+                ("SELECT substr(payload_json, 1, %d) AS payload_json FROM orchestration_v2_projection_turn_items "
+                 "WHERE thread_id = ? AND run_id = ? AND type = 'error' "
+                 "ORDER BY ordinal DESC LIMIT 1;") % T3_MAX_ROW_BYTES,
                 (thread_id, run_id),
             ).fetchone()
             if row:
@@ -5052,6 +5078,59 @@ def _t3_error_detail(cur: sqlite3.Cursor, thread_id: str, run_id: Optional[str],
     return "Run failed"
 
 
+class _T3Refused(Exception):
+    """Internal: a descriptor failed a confinement check."""
+
+
+def open_t3_db_fd(
+    candidate: str,
+    root: str,
+    uid: Optional[int] = None,
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Optional[int]:
+    """Open the T3 DB and validate the DESCRIPTOR, returning it only if trusted.
+
+    Validating a path and then reopening it is a swap window: a same-uid writer
+    can replace the name after the check, so the file read would not be the file
+    validated. Every check here runs on the opened descriptor instead — regular
+    file, owner, mode via fstat, containment and ancestor chain via
+    /proc/self/fd. Returns None (soft refusal) on any failure; the caller owns
+    the descriptor.
+    """
+    own = os.getuid() if uid is None else uid
+    trusted_uids: Sequence[int] = (own, 0) if ancestor_uids is None else tuple(ancestor_uids)
+    if not candidate or not root:
+        return None
+    try:
+        fd = os.open(candidate, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise _T3Refused("not a regular file")
+        if info.st_uid != own:
+            raise _T3Refused("not owned by this user")
+        if stat.S_IMODE(info.st_mode) & HERMES_CONFINE_MODE:
+            raise _T3Refused("group/other writable")
+        # The descriptor is the authority: realpath of the fd resolves the inode
+        # actually opened, so a swap before the open lands on the planted file
+        # here and is judged where it really lives.
+        descriptor = os.path.realpath(f"/proc/self/fd/{fd}")
+        root_real = os.path.realpath(root)
+        if descriptor.endswith(" (deleted)") or not _within(descriptor, root_real):
+            raise _T3Refused("outside the trust root")
+        if not _chain_trusted(descriptor, trusted_uids, root_real):
+            raise _T3Refused("unsafe directory chain")
+        return fd
+    except (_T3Refused, OSError):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
 def read_t3_agents(
     db_path: Optional[str] = None,
     t3_win: Optional[Dict[str, Any]] = None,
@@ -5064,26 +5143,48 @@ def read_t3_agents(
     Returns ``(db_readable, cards)``. ``db_readable`` is True only when a
     validated v2 database was opened and queried cleanly, which lets the
     standalone scanner drop raw T3 child processes without duplicating them.
+
+    The lease is taken on the DESCRIPTOR, not the path. Validating a name and
+    then reopening it is a swap window: a same-uid writer can replace the name
+    after the check, so the file read is not the file validated. Instead the
+    candidate is opened once with O_NOFOLLOW|O_NONBLOCK, and every check —
+    regular file, owner, mode, realpath containment, ancestor chain — runs on
+    that open descriptor via fstat and /proc/self/fd. SQLite is then handed
+    `/proc/self/fd/<fd>`, which reads that same inode (verified: it keeps
+    reading the validated inode even after the name is replaced). O_NONBLOCK is
+    load-bearing: a FIFO planted in the window would otherwise block
+    sqlite3.connect() forever and wedge the whole collector tick.
     """
+    own = os.getuid()
+    trusted_uids: Sequence[int] = (own, 0)
     if db_path is not None:
-        root = trust_root if trust_root is not None else os.path.dirname(os.path.abspath(db_path))
-        real_db = _validate_t3_db_file(db_path, root)
+        # An explicit path is a test/debug seam. Defaulting the root to the
+        # file's own parent would make "inside a root" mean "inside a directory
+        # I can write", so require the anchor from the caller.
+        root = trust_root if trust_root is not None else validated_home(own, trusted_uids)
+        candidate = db_path
     else:
-        real_db = t3_state_db_path()
-    if not real_db:
+        root = validated_home(own, trusted_uids)
+        candidate = t3_state_db_path()
+    if not candidate or not root:
         return False, []
-
-    now_ts = time.time() if now is None else float(now)
-    cutoff_iso = datetime.fromtimestamp(now_ts - T3_RECENT_COMPLETED_SEC, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-
     conn: Optional[sqlite3.Connection] = None
+    db_fd = open_t3_db_fd(candidate, root, own, trusted_uids)
+    if db_fd is None:
+        return False, []
     try:
-        db_uri = f"file:{quote(real_db, safe='/')}?mode=ro"
+        now_ts = time.time() if now is None else float(now)
+        cutoff_iso = datetime.fromtimestamp(now_ts - T3_RECENT_COMPLETED_SEC, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+        db_uri = f"file:/proc/self/fd/{db_fd}?mode=ro"
         conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         cur.execute("PRAGMA query_only = ON;")
         cur.execute("PRAGMA busy_timeout = 300;")
+        # Data-only hardening: a crafted DB owns its schema, so refuse to let
+        # an attacker-defined view or trigger participate in our queries.
+        cur.execute("PRAGMA trusted_schema = OFF;")
 
         has_v2 = cur.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_v2_projection_threads' LIMIT 1;"
@@ -5091,20 +5192,25 @@ def read_t3_agents(
         if not has_v2:
             return False, []
 
-        active_run_tids: Set[str] = {
+        # Ordered list, in query order: a set would lose it and the card subset
+        # would flap tick to tick. ORDER BY makes truncation deterministic.
+        active_run_tids: List[str] = [
             r["thread_id"]
             for r in cur.execute(
-                "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs "
-                "WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting') LIMIT 64;"
+                "SELECT thread_id, MAX(requested_at) AS latest FROM orchestration_v2_projection_runs "
+                "WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting') "
+                "GROUP BY thread_id ORDER BY latest DESC LIMIT 64;"
             )
             if r["thread_id"]
-        }
+        ]
 
         pending_reqs: Dict[str, Dict[str, Any]] = {}
         try:
             for r in cur.execute(
-                "SELECT thread_id, kind, created_at, payload_json FROM orchestration_v2_projection_runtime_requests "
-                "WHERE status = 'pending' AND resolved_at IS NULL ORDER BY created_at DESC LIMIT 64;"
+                ("SELECT thread_id, kind, created_at, substr(payload_json, 1, %d) AS payload_json "
+                 "FROM orchestration_v2_projection_runtime_requests "
+                 "WHERE status = 'pending' AND resolved_at IS NULL "
+                 "ORDER BY created_at DESC LIMIT 64;") % T3_MAX_ROW_BYTES,
             ):
                 tid = r["thread_id"]
                 if tid and tid not in pending_reqs:
@@ -5112,13 +5218,22 @@ def read_t3_agents(
         except Exception:
             pass
 
+        # A pending request belongs to the run that created it. Keep the newest
+        # per thread so a stale request (older than the latest run) can be told
+        # apart from a live one below.
+        pending_req_ts: Dict[str, float] = {}
+        for tid, req in pending_reqs.items():
+            ts = _parse_iso_timestamp(req.get("created_at"))
+            if ts is not None:
+                pending_req_ts[tid] = ts
+
         active_items_by_tid: Dict[str, List[Dict[str, Any]]] = {}
         try:
             for r in cur.execute(
-                "SELECT thread_id, run_id, ordinal, type, status, payload_json "
-                "FROM orchestration_v2_projection_turn_items "
-                "WHERE status IN ('pending', 'running', 'waiting') "
-                "ORDER BY thread_id, ordinal DESC LIMIT 128;"
+                ("SELECT thread_id, run_id, ordinal, type, status, substr(payload_json, 1, %d) AS payload_json "
+                 "FROM orchestration_v2_projection_turn_items "
+                 "WHERE status IN ('pending', 'running', 'waiting') "
+                 "ORDER BY thread_id, ordinal DESC LIMIT 128;") % T3_MAX_ROW_BYTES,
             ):
                 tid = r["thread_id"]
                 if tid:
@@ -5129,9 +5244,10 @@ def read_t3_agents(
         live_ps_by_tid: Dict[str, Dict[str, Any]] = {}
         try:
             for r in cur.execute(
-                "SELECT provider_session_id, thread_id, provider, driver, status, updated_at, payload_json "
-                "FROM orchestration_v2_projection_provider_sessions "
-                "WHERE status != 'stopped' ORDER BY updated_at DESC LIMIT 64;"
+                ("SELECT provider_session_id, thread_id, provider, driver, status, updated_at, "
+                 "substr(payload_json, 1, %d) AS payload_json "
+                 "FROM orchestration_v2_projection_provider_sessions "
+                 "WHERE status != 'stopped' ORDER BY updated_at DESC LIMIT 64;") % T3_MAX_ROW_BYTES,
             ):
                 tid = r["thread_id"]
                 if tid and tid not in live_ps_by_tid:
@@ -5139,7 +5255,7 @@ def read_t3_agents(
         except Exception:
             pass
 
-        recent_tids: Set[str] = {
+        recent_tids: List[str] = [
             r["thread_id"]
             for r in cur.execute(
                 "SELECT thread_id FROM orchestration_v2_projection_threads "
@@ -5148,12 +5264,22 @@ def read_t3_agents(
                 (cutoff_iso,),
             )
             if r["thread_id"]
-        }
+        ]
 
-        candidate_tids = [
-            tid for tid in (active_run_tids | set(pending_reqs) | set(active_items_by_tid) | set(live_ps_by_tid) | recent_tids)
-            if tid and not str(tid).startswith("thread:subagent:")
-        ][:64]
+        # Deterministic, priority-ordered: a set union iterated in hash order made
+        # the visible 32-card subset change every tick (PYTHONHASHSEED), so the
+        # one thread awaiting input could flicker in and out. Order by signal
+        # strength, then thread id for a stable tiebreak, and cut once.
+        candidate_tids: List[str] = []
+        seen_tids: Set[str] = set()
+        for bucket in (list(pending_reqs), list(active_items_by_tid), active_run_tids,
+                       list(live_ps_by_tid), recent_tids):
+            for tid in bucket:
+                if not tid or str(tid).startswith("thread:subagent:") or tid in seen_tids:
+                    continue
+                seen_tids.add(tid)
+                candidate_tids.append(tid)
+        candidate_tids = candidate_tids[:64]
 
         if not candidate_tids:
             return True, []
@@ -5172,11 +5298,13 @@ def read_t3_agents(
             can_focus = False
 
         cards: List[Dict[str, Any]] = []
+        thread_errors = 0
         for tid in candidate_tids:
             try:
                 t_row = cur.execute(
                     "SELECT t.thread_id, t.project_id, t.title, t.default_provider, t.updated_at, "
-                    "       t.archived_at, t.deleted_at, t.payload_json, "
+                    "       t.archived_at, t.deleted_at, "
+                    "       substr(t.payload_json, 1, %d) AS payload_json, " % T3_MAX_ROW_BYTES +
                     "       p.title AS project_title, p.workspace_root AS project_root "
                     "FROM orchestration_v2_projection_threads t "
                     "LEFT JOIN projection_projects p ON p.project_id = t.project_id "
@@ -5196,8 +5324,10 @@ def read_t3_agents(
                 is_snoozed = bool(snoozed_until and snoozed_until > now_ts)
 
                 run_row = cur.execute(
-                    "SELECT run_id, ordinal, provider, status, requested_at, completed_at, payload_json "
-                    "FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY ordinal DESC LIMIT 1;",
+                    ("SELECT run_id, ordinal, provider, status, requested_at, completed_at, "
+                     "substr(payload_json, 1, %d) AS payload_json "
+                     "FROM orchestration_v2_projection_runs "
+                     "WHERE thread_id = ? ORDER BY ordinal DESC LIMIT 1;") % T3_MAX_ROW_BYTES,
                     (tid,),
                 ).fetchone()
                 run_status = (run_row["status"] or "").lower() if run_row else ""
@@ -5207,8 +5337,24 @@ def read_t3_agents(
 
                 pending_req = pending_reqs.get(tid)
                 t_items = active_items_by_tid.get(tid, [])
-                waiting_items = [it for it in t_items if (it.get("status") or "").lower() == "waiting"]
-                running_items = [it for it in t_items if (it.get("status") or "").lower() in ("running", "pending")]
+                # Scope every wait signal to the CURRENT run. A pending request
+                # or waiting turn item left over from an earlier run would
+                # otherwise latch the card to 'waiting' forever while the
+                # thread has moved on — the exact wrong-state the plugin
+                # exists to avoid. Items from a prior run are ignored.
+                def _same_run(item: Dict[str, Any]) -> bool:
+                    if not run_id:
+                        return True
+                    return (item.get("run_id") or None) == run_id
+
+                waiting_items = [
+                    it for it in t_items
+                    if (it.get("status") or "").lower() == "waiting" and _same_run(it)
+                ]
+                running_items = [
+                    it for it in t_items
+                    if (it.get("status") or "").lower() in ("running", "pending") and _same_run(it)
+                ]
 
                 ps_row = live_ps_by_tid.get(tid)
                 ps_payload = _safe_json_dict(ps_row.get("payload_json")) if ps_row else {}
@@ -5216,7 +5362,25 @@ def read_t3_agents(
                 ps_is_shared = (":shared" in str(ps_row.get("provider_session_id") or "")) if ps_row else False
 
                 is_run_active = run_status in ("queued", "preparing", "starting", "running", "waiting")
-                is_waiting = bool(pending_req or waiting_items or run_status == "waiting" or ps_status == "waiting")
+                # A pending request only means "waiting" if it belongs to the
+                # current run (or no run started after it), the thread is not
+                # settled/snoozed, and it is not older than the completion
+                # window. Otherwise a 3-day-old approval would pin a running
+                # thread to 'waiting' forever.
+                req_is_live = bool(pending_req)
+                req_ts = pending_req_ts.get(tid)
+                if req_is_live and req_ts is not None:
+                    if run_row is not None:
+                        run_started = _parse_iso_timestamp(run_row["requested_at"])
+                        if run_started is not None and req_ts < run_started - 60:
+                            req_is_live = False
+                    if (now_ts - req_ts) > T3_RECENT_COMPLETED_SEC:
+                        req_is_live = False
+                is_waiting = bool(
+                    (req_is_live or waiting_items or run_status == "waiting" or ps_status == "waiting")
+                    and not settled_at
+                    and not is_snoozed
+                )
                 is_recent_completion = (
                     run_completed_ts is not None
                     and (now_ts - run_completed_ts) <= T3_RECENT_COMPLETED_SEC
@@ -5226,18 +5390,26 @@ def read_t3_agents(
                 has_question = False
                 if is_waiting:
                     status = "waiting"
-                    has_question = True
-                    detail_raw = _t3_waiting_detail(pending_req, waiting_items)
+                    # Only a real question/approval row makes this a prompt; a
+                    # bare run/provider status must not claim the user's input.
+                    has_question = bool(req_is_live or waiting_items)
+                    detail_raw = _t3_waiting_detail(pending_req if req_is_live else None, waiting_items)
                 elif is_run_active:
                     status = "working"
                     detail_raw = _t3_working_detail(run_status, running_items)
-                elif run_status == "failed" and not settled_at and not is_snoozed and (is_recent_completion or ps_row):
+                elif run_status == "failed" and not settled_at and not is_snoozed and is_recent_completion:
                     status = "error"
                     detail_raw = _t3_error_detail(cur, tid, run_id, ps_payload)
                 elif run_status == "completed" and not settled_at and not is_snoozed and is_recent_completion:
                     status = "completed"
                     detail_raw = _t3_completed_detail(cur, tid, run_id)
                 elif ps_row and not ps_is_shared and not is_snoozed:
+                    # "Warm" means recently touched. An install that crashed
+                    # without writing a 'stopped' row would otherwise leave a
+                    # permanent idle card.
+                    ps_updated = _parse_iso_timestamp(ps_row.get("updated_at"))
+                    if ps_updated is not None and (now_ts - ps_updated) > T3_RECENT_COMPLETED_SEC:
+                        continue
                     status = "idle"
                     detail_raw = "Ready for prompt"
                 else:
@@ -5263,11 +5435,14 @@ def read_t3_agents(
                     or (ps_payload.get("cwd") if isinstance(ps_payload.get("cwd"), str) else "")
                 )
                 proj_title = (t_row["project_title"] or "").strip()
-                repo_name = (
+                # Every free-text field below is agent/model-controlled (it comes
+                # from another app's database), so each one is redacted before it
+                # can reach the panel — not just title and detail.
+                repo_name = redact_secrets(
                     proj_title if proj_title and proj_title.lower() != "no project"
                     else (os.path.basename(cwd.rstrip("/")) if cwd else "")
                 )
-                clean_cwd = shorten_path(cwd)
+                clean_cwd = redact_secrets(shorten_path(cwd))
 
                 raw_title = (t_row["title"] or "").strip()
                 effective_title = redact_secrets(raw_title) if raw_title else (
@@ -5276,7 +5451,8 @@ def read_t3_agents(
                 detail_display = redact_secrets(detail_raw) if detail_raw else clean_cwd
 
                 branch = t_payload.get("branch") if isinstance(t_payload.get("branch"), str) else ""
-                tab_name = branch.strip() if branch.strip() else "T3 Code"
+                tab_name = redact_secrets(branch.strip()) if branch.strip() else "T3 Code"
+                model_name = redact_secrets(model_name)
                 focused = bool(win_is_focused and raw_title and raw_title in win_title)
 
                 cards.append({
@@ -5304,8 +5480,15 @@ def read_t3_agents(
                 if len(cards) >= T3_MAX_CARDS:
                     break
             except Exception:
+                thread_errors += 1
                 continue
 
+        # A clean read means the threads we looked at were actually readable. If
+        # every candidate raised (schema drift, a dropped table), report failure
+        # so the caller falls back to raw T3 processes instead of silently
+        # showing nothing while claiming the DB was fine.
+        if thread_errors and not cards:
+            return False, []
         return True, cards
     except Exception:
         return False, []
@@ -5315,6 +5498,10 @@ def read_t3_agents(
                 conn.close()
             except Exception:
                 pass
+        try:
+            os.close(db_fd)
+        except OSError:
+            pass
 
 
 def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
@@ -5552,6 +5739,36 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                     t3_anc = next((a for a in ancestors if is_t3_process(a["cmd"], a.get("argv"))), None)
                     if t3_anc:
                         t3_server_pid = t3_anc["pid"]
+
+                if is_in_t3:
+                    # T3 agents have no per-thread target when the DB is
+                    # unreadable, and T3 must never be killable: a 'terminal'
+                    # card here would carry the T3 window's address, so one ✕
+                    # would SIGTERM every agent under T3 and close the app.
+                    # Keep T3 identity and hide both controls instead.
+                    target_bucket.append({
+                        "pane_id": f"t3:proc:{pid}",
+                        "pid": pid,
+                        "origin": "t3",
+                        "origin_label": "T3 Code",
+                        "agent": agent_type,
+                        "agent_display": agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize(),
+                        "status": effective_status,
+                        "title": effective_title,
+                        "detail": detail_display,
+                        "cwd": clean_cwd,
+                        "repo": repo_name,
+                        "workspace": workspace_name,
+                        "tab": tab_name,
+                        "pane_label": f"PID {pid}",
+                        "focused": False,
+                        "model": model_name or "",
+                        "session_path": session_path or "",
+                        "has_question": has_question,
+                        "can_focus": False,
+                        "can_control": False,
+                    })
+                    continue
 
                 target_bucket.append({
                     "pane_id": pane_id,
@@ -6310,12 +6527,16 @@ def focus_pane(target_id: str) -> Dict[str, Any]:
     if target_id.startswith("t3:"):
         t3_win = find_t3_hypr_window(clients)
         if t3_win:
-            focus_hypr_window(t3_win)
+            focused = focus_hypr_window(t3_win)
+            if focused is False:
+                return {"ok": False, "target": target_id, "error": "T3 Code refused the focus request"}
+            # Hyprland can report "workspace": null, so .get() with a default
+            # only guards a MISSING key — `or {}` guards a present null.
             return {
                 "ok": True,
                 "target": target_id,
-                "focused_window": t3_win.get("title", "T3 Code"),
-                "workspace": t3_win.get("workspace", {}).get("id"),
+                "focused_window": t3_win.get("title") or "T3 Code",
+                "workspace": (t3_win.get("workspace") or {}).get("id"),
             }
         return {"ok": False, "error": "T3 Code window not found"}
 

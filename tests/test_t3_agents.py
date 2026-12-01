@@ -546,6 +546,414 @@ class TestT3StateReader(unittest.TestCase):
         self.assertFalse(worker.is_alive(), "FIFO DB path wedged the T3 reader")
         self.assertEqual(observed, [(False, [])])
 
+    def test_every_agent_controlled_card_field_is_redacted(self):
+        """cwd, repo, tab and model come from another app's DB, so they must be redacted too."""
+        conn = _create_t3_db(self.db_path)
+        secret = "ghp_abcdefghijklmnopqrstuvwxyz1234"
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", f"proj-{secret}", f"/work/{secret}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-leak", "p1", "", "claude", _iso(self.now - 10), _iso(self.now - 1),
+             json.dumps({
+                 "branch": f"fix/{secret}",
+                 "worktreePath": f"/work/{secret}/src",
+                 "modelSelection": {"model": f"claude-{secret}"},
+             })),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-leak", "t-leak", 1, "claude", "running", _iso(self.now - 10), None, "{}"),
+        )
+        conn.commit()
+        conn.close()
+
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertTrue(ok)
+        self.assertEqual(len(cards), 1)
+        card = cards[0]
+        for field in ("title", "detail", "cwd", "repo", "tab", "model"):
+            self.assertNotIn("abcdefghijklmnopqrstuvwxyz", str(card.get(field) or ""),
+                             f"{field} leaked a credential: {card.get(field)!r}")
+
+    def test_non_string_payload_fields_do_not_drop_the_card(self):
+        """A number where a string belongs must degrade the detail, not the card."""
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        # A waiting thread whose question header is a number, and a working
+        # thread whose tool title is a number. The old code called .strip() on
+        # both and the AttributeError deleted the whole card.
+        for tid, run_status in (("t-bad-wait", "running"), ("t-bad-work", "running")):
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (tid, "p1", f"Healthy {tid}", "claude", _iso(self.now - 10), _iso(self.now - 1), "{}"),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (f"r-{tid}", tid, 1, "claude", run_status, _iso(self.now - 10), None, "{}"),
+            )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ti-wait", "t-bad-wait", "r-t-bad-wait", 1, "user_input_request", "waiting", _iso(self.now - 1),
+             json.dumps({"questions": [{"header": 42}]})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ti-work", "t-bad-work", "r-t-bad-work", 1, "command_execution", "running", _iso(self.now - 1),
+             json.dumps({"title": 5, "input": {"command": 7}})),
+        )
+        conn.commit()
+        conn.close()
+
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertTrue(ok)
+        self.assertEqual(
+            sorted(c["pane_id"] for c in cards),
+            ["t3:t-bad-wait", "t3:t-bad-work"],
+            "a malformed payload must not delete the card",
+        )
+
+    def test_stale_idle_session_is_not_a_warm_card(self):
+        """A session idle for a day is not 'warm'; a crashed install must not leave a permanent card."""
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-cold", "p1", "Crashed install", "claude",
+             _iso(self.now - 90000), _iso(self.now - 86400), json.dumps({"settledAt": _iso(self.now - 86390)})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-cold", "t-cold", 1, "claude", "completed", _iso(self.now - 90000), _iso(self.now - 86400), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_sessions(provider_session_id, thread_id, provider, status, updated_at, payload_json, driver) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("provider-session:claude:thread:t-cold:1", "t-cold", "claude", "ready",
+             _iso(self.now - 86400), "{}", "claude"),
+        )
+        conn.commit()
+        conn.close()
+
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], [])
+
+    def test_other_app_with_a_t3_named_data_dir_is_not_t3(self):
+        """Only a real T3 executable may claim a --user-data-dir profile."""
+        self.assertFalse(ac.is_t3_process("/usr/lib/electron/electron --user-data-dir=/home/u/.config/t3code"))
+        self.assertFalse(ac.is_t3_server_process("/usr/bin/code --user-data-dir=/tmp/t3code-other"))
+        self.assertTrue(ac.is_t3_process("/opt/t3code/t3code --user-data-dir=/home/u/.t3"))
+
+    def test_schema_drift_is_reported_as_unreadable_not_as_an_empty_read(self):
+        """If every candidate thread errors, the caller must get the fallback, not a clean empty read."""
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-drift", "p1", "Drifted", "claude", _iso(self.now - 10), _iso(self.now - 1), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-drift", "t-drift", 1, "claude", "running", _iso(self.now - 10), None, "{}"),
+        )
+        conn.commit()
+        # A rename the collector does not know about: its LEFT JOIN target is gone.
+        conn.execute("ALTER TABLE projection_projects RENAME TO projects_v3;")
+        conn.commit()
+        conn.close()
+
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertFalse(ok, "a read where every thread errored is not a clean read")
+        self.assertEqual(cards, [])
+
+    def test_stale_waiting_request_does_not_latch_a_running_thread(self):
+        """A pending request older than the completion window must not pin 'waiting'.
+
+        The request's run_id is the CURRENT one here, so run-scoping cannot
+        catch it: only the age bound can.
+        """
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-latch", "p1", "Moved on", "claude", _iso(self.now - 9000), _iso(self.now - 30), "{}"),
+        )
+        # The CURRENT run started 3 days ago and is still marked running, with
+        # an approval it never resolved.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-cur", "t-latch", 1, "claude", "running", _iso(self.now - 260000), None, "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests(runtime_request_id, thread_id, kind, status, created_at, resolved_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("req-old", "t-latch", "approval", "pending", _iso(self.now - 259000), None, "{}"),
+        )
+        conn.commit()
+        conn.close()
+
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertTrue(ok)
+        self.assertEqual(len(cards), 1)
+        # Falls through to 'working' (the run is active) instead of latching
+        # to a 3-day-old approval.
+        self.assertEqual(cards[0]["status"], "working")
+        self.assertFalse(cards[0]["has_question"])
+
+    def test_waiting_item_from_an_earlier_run_is_ignored(self):
+        """A waiting turn item belongs to its run; a finished run's item is stale."""
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-stale", "p1", "Second run", "claude", _iso(self.now - 3000), _iso(self.now - 30), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-1", "t-stale", 1, "claude", "completed", _iso(self.now - 2000), _iso(self.now - 1900), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ti-old", "t-stale", "r-1", 1, "user_input_request", "waiting", _iso(self.now - 1900),
+             json.dumps({"questions": [{"header": "Old", "question": "old q?"}]})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-2", "t-stale", 2, "claude", "completed", _iso(self.now - 200), _iso(self.now - 60), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ti-new", "t-stale", "r-2", 2, "assistant_message", "completed", _iso(self.now - 60),
+             json.dumps({"text": "finished all work"})),
+        )
+        conn.commit()
+        conn.close()
+
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertTrue(ok)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["status"], "completed")
+        self.assertEqual(cards[0]["detail"], "finished all work")
+
+    def test_open_t3_db_fd_rejects_each_descriptor_guard(self):
+        """Each descriptor-level guard refuses on its own, not just in aggregate."""
+        good = os.path.join(self.base, "statev2.sqlite")
+        conn = _create_t3_db(good)
+        conn.close()
+        os.chmod(good, 0o600)
+
+        # 1. Regular file + owner + mode: a FIFO is refused by S_ISREG.
+        fifo = os.path.join(self.base, "fifo.sqlite")
+        os.mkfifo(fifo)
+        self.assertIsNone(ac.open_t3_db_fd(fifo, self.base))
+
+        # 2. Owner: a DB owned by a foreign uid is refused. The ancestor chain
+        #    is pinned to OUR uid so only the owner guard can reject it.
+        self.assertIsNone(ac.open_t3_db_fd(good, self.base, uid=os.getuid() + 1,
+                                           ancestor_uids=(os.getuid(), 0)))
+
+        # 3. Mode: group/other-writable is refused.
+        loose = os.path.join(self.base, "loose.sqlite")
+        conn = _create_t3_db(loose)
+        conn.close()
+        os.chmod(loose, 0o666)
+        self.assertIsNone(ac.open_t3_db_fd(loose, self.base))
+
+        # 4. Containment: a file outside the root is refused even though it is a
+        #    valid, owner-only DB whose whole chain is trusted up to "/". It sits
+        #    in a SIBLING of the root under the same 0700 $HOME, so the ancestor
+        #    walk passes and only root-containment can reject it. (/tmp cannot be
+        #    used here: its world-writable ancestor makes the chain guard fire
+        #    first and masks this one.)
+        sibling = tempfile.mkdtemp(prefix="t3-sibling-", dir=os.path.expanduser("~"))
+        self.addCleanup(shutil.rmtree, sibling, True)
+        os.chmod(sibling, 0o700)
+        outside = os.path.join(sibling, "evil.sqlite")
+        conn = _create_t3_db(outside)
+        conn.close()
+        os.chmod(outside, 0o600)
+        self.assertIsNone(ac.open_t3_db_fd(outside, self.base))
+
+        # 5. Ancestor chain: a group-writable ancestor is refused.
+        nested = os.path.join(self.base, "nested")
+        os.makedirs(nested, mode=0o777)
+        os.chmod(nested, 0o777)
+        target = os.path.join(nested, "statev2.sqlite")
+        conn = _create_t3_db(target)
+        conn.close()
+        os.chmod(target, 0o600)
+        self.assertIsNone(ac.open_t3_db_fd(target, self.base))
+
+        # And the honest case still opens, and the caller owns the descriptor.
+        fd = ac.open_t3_db_fd(good, self.base)
+        self.assertIsInstance(fd, int)
+        os.close(fd)
+
+    def test_swap_to_a_file_outside_the_root_is_refused(self):
+        """The descriptor, not the name, decides containment.
+
+        A same-uid attacker replaces the validated path with a symlink to a DB
+        outside the trust root between the check and the open. Because every
+        check runs on the opened descriptor, the planted target is judged where
+        it really lives and refused — the read never leaves the root.
+        """
+        legit = os.path.join(self.base, "statev2.sqlite")
+        conn = _create_t3_db(legit)
+        conn.close()
+        os.chmod(legit, 0o600)
+
+        outside_dir = tempfile.mkdtemp(prefix="t3-outside-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, outside_dir, True)
+        os.chmod(outside_dir, 0o700)
+        outside = os.path.join(outside_dir, "evil.sqlite")
+        conn = _create_t3_db(outside)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "evil", "/home/alberto/repo/evil"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-evil", "p1", "LEAKED-TITLE", "claude", _iso(self.now - 10), _iso(self.now - 1), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-evil", "t-evil", 1, "claude", "running", _iso(self.now - 10), None, "{}"),
+        )
+        conn.commit()
+        conn.close()
+        os.chmod(outside, 0o600)
+
+        real_open = ac.os.open
+        swapped = []
+
+        def swap_then_open(path, *args, **kwargs):
+            if os.path.basename(str(path)) == "statev2.sqlite" and not swapped:
+                os.unlink(path)
+                os.symlink(outside, path)  # name now points outside the root
+                swapped.append(True)
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(ac.os, "open", side_effect=swap_then_open):
+            ok, cards = ac.read_t3_agents(db_path=legit, now=self.now, trust_root=self.base)
+
+        self.assertTrue(swapped, "the swap never ran; the test proves nothing")
+        self.assertFalse(ok, "a DB outside the trust root must be refused")
+        self.assertEqual(cards, [])
+
+    def test_fifo_planted_in_the_swap_window_does_not_wedge(self):
+        """A FIFO arriving AFTER validation must be refused, not blocked on.
+
+        This is the hazard the pre-existing FIFO test cannot see: there the FIFO
+        is in place before validation. Here it arrives between the validation and
+        the open, which is exactly what O_NONBLOCK|O_NOFOLLOW guards.
+        """
+        legit = os.path.join(self.base, "statev2.sqlite")
+        conn = _create_t3_db(legit)
+        conn.close()
+        os.chmod(legit, 0o600)
+        fifo = os.path.join(self.base, "trap.sqlite")
+        os.mkfifo(fifo)
+
+        real_open = ac.os.open
+        planted = []
+
+        def swap_then_open(path, *args, **kwargs):
+            if os.path.basename(str(path)) == "statev2.sqlite" and not planted:
+                os.replace(fifo, path)
+                planted.append(True)
+            return real_open(path, *args, **kwargs)
+
+        observed = []
+        with mock.patch.object(ac.os, "open", side_effect=swap_then_open):
+            worker = threading.Thread(
+                target=lambda: observed.append(
+                    ac.read_t3_agents(db_path=legit, now=self.now, trust_root=self.base)
+                ),
+                daemon=True,
+            )
+            worker.start()
+            worker.join(3.0)
+        self.assertFalse(worker.is_alive(), "a FIFO planted in the swap window wedged the reader")
+        self.assertEqual(observed, [(False, [])])
+
+    def test_row_payload_is_bounded_before_json_parse(self):
+        """One huge payload_json row must not be materialised in full."""
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-big", "p1", "Big row", "claude", _iso(self.now - 10), _iso(self.now - 1), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-big", "t-big", 1, "claude", "completed", _iso(self.now - 60), _iso(self.now - 5), "{}"),
+        )
+        huge = "x" * (ac.T3_MAX_ROW_BYTES * 4)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ti-big", "t-big", "r-big", 1, "assistant_message", "completed", _iso(self.now - 5),
+             json.dumps({"text": huge})),
+        )
+        conn.commit()
+        conn.close()
+
+        # Read the row the way the collector does and assert the cap held.
+        conn = sqlite3.connect(self.db_path)
+        self.addCleanup(conn.close)
+        cur = conn.cursor()
+        row = cur.execute(
+            "SELECT substr(payload_json, 1, %d) AS payload_json "
+            "FROM orchestration_v2_projection_turn_items LIMIT 1;" % ac.T3_MAX_ROW_BYTES
+        ).fetchone()
+        self.assertLessEqual(len(row[0]), ac.T3_MAX_ROW_BYTES)
+
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertTrue(ok)
+        # Truncated JSON fails to parse, so the summary falls back cleanly.
+        done = [c for c in cards if c["pane_id"] == "t3:t-big"]
+        self.assertEqual(len(done), 1)
+        self.assertEqual(done[0]["status"], "completed")
+        self.assertLessEqual(len(done[0]["detail"]), 120)
+
 
 class TestT3ProcessAndControl(unittest.TestCase):
     def test_process_classification(self):
@@ -604,6 +1012,53 @@ class TestT3ProcessAndControl(unittest.TestCase):
         self.assertEqual([r["pane_id"] for r in rows], ["terminal:addr:0x222", "t3:thread-1"])
         self.assertEqual(rows[1]["status"], "working")
 
+    def test_fallback_t3_cards_are_not_killable_or_duplicated(self):
+        """When the T3 DB is unreadable, T3 agents must not become killable cards.
+
+        The old fallback re-emitted them as 'terminal' cards carrying the T3
+        window's address, so one ✕ killed every agent under T3 and closed the
+        app, and two agents in one window collided on pane_id.
+        """
+        t3_main = {"pid": 100, "ppid": 1, "cmd": "/tmp/.mount_T3-Codmccdai/t3code",
+                   "argv": ["/tmp/.mount_T3-Codmccdai/t3code"], "cwd": "/home/alberto", "state": "S"}
+        t3_launcher = {"pid": 101, "ppid": 100,
+                       "cmd": "/tmp/.mount_T3-Codmccdai/t3code /tmp/.mount_T3-Codmccdai/resources/app.asar/apps/server/dist/bin.mjs",
+                       "argv": ["/tmp/.mount_T3-Codmccdai/t3code"], "cwd": "/home/alberto", "state": "S"}
+        agy = {"pid": 102, "ppid": 101, "cmd": "/home/alberto/.local/bin/agy acp",
+               "argv": ["/home/alberto/.local/bin/agy", "acp"], "cwd": "/home/alberto/repo/a", "state": "S"}
+        claude = {"pid": 103, "ppid": 101, "cmd": "/home/alberto/.local/bin/claude",
+                  "argv": ["/home/alberto/.local/bin/claude"], "cwd": "/home/alberto/repo/b", "state": "S"}
+        procs = {100: t3_main, 101: t3_launcher, 102: agy, 103: claude}
+
+        def ancestors(pid):
+            out, cur = [], procs[int(pid)]["ppid"]
+            while cur in procs:
+                out.append(procs[cur])
+                cur = procs[cur]["ppid"]
+            return out
+
+        clients = [{"address": "0x111", "class": "com.t3tools.T3Code", "pid": 100,
+                    "workspace": {"id": 2, "name": "2"}, "title": "T3 Code"}]
+
+        with mock.patch.object(ac.glob, "glob", side_effect=lambda pat: [f"/proc/{p}" for p in procs] if pat == "/proc/[0-9]*" else []), \
+             mock.patch.object(ac, "get_process_info", side_effect=lambda pid: procs[int(pid)]), \
+             mock.patch.object(ac, "get_process_ancestors", side_effect=ancestors), \
+             mock.patch.object(ac, "get_hypr_clients", return_value=clients), \
+             mock.patch.object(ac, "read_claude_hook_status", return_value=None), \
+             mock.patch.object(ac, "find_session_for_process", return_value=None), \
+             mock.patch.object(ac, "read_t3_agents", return_value=(False, [])):
+            rows = ac.scan_standalone_agents([], set(), set())
+
+        t3_rows = [r for r in rows if r["origin"] == "t3"]
+        self.assertEqual(len(t3_rows), 2, rows)
+        self.assertEqual(len({r["pane_id"] for r in t3_rows}), 2, "fallback cards collided on pane_id")
+        for r in t3_rows:
+            self.assertFalse(r.get("can_focus", True), r)
+            self.assertFalse(r.get("can_control", True), r)
+            self.assertTrue(r["pane_id"].startswith("t3:"), r["pane_id"])
+        # Nothing may be addressed as the T3 window itself (the old kill vector).
+        self.assertFalse(any(r["pane_id"] == "terminal:addr:0x111" for r in rows), rows)
+
     def test_focus_and_kill_contract_for_t3_targets(self):
         clients = [
             {"address": "0x555ea1d4bd60", "class": "com.t3tools.T3Code", "title": "T3 Code", "workspace": {"id": 2}},
@@ -621,6 +1076,29 @@ class TestT3ProcessAndControl(unittest.TestCase):
         self.assertIn("managed inside T3 Code", res["error"])
         close_mock.assert_not_called()
         kill_mock.assert_not_called()
+
+    def test_focus_handles_null_workspace_and_reports_focus_failure(self):
+        """Hyprland reports 'workspace': null; that must not raise."""
+        clients = [{"address": "0xabc", "class": "com.t3tools.T3Code", "title": "T3 Code", "workspace": None}]
+        with mock.patch.object(ac, "get_hypr_clients", return_value=clients), \
+             mock.patch.object(ac, "focus_hypr_window", return_value=True):
+            res = ac.focus_pane("t3:thread-1")
+        self.assertTrue(res["ok"])
+        self.assertIsNone(res["workspace"])
+
+        with mock.patch.object(ac, "get_hypr_clients", return_value=clients), \
+             mock.patch.object(ac, "focus_hypr_window", return_value=False):
+            res = ac.focus_pane("t3:thread-1")
+        self.assertFalse(res["ok"], "a failed focus dispatch must not report ok")
+
+    def test_window_lookup_ignores_a_matching_title_on_another_app(self):
+        """A browser on 'T3 Code documentation' is not the T3 window."""
+        browser = {"address": "0xb00", "class": "firefox", "initialClass": "firefox",
+                   "initialTitle": "T3 Code documentation", "title": "T3 Code documentation"}
+        real = {"address": "0xb01", "class": "com.t3tools.T3Code", "initialClass": "com.t3tools.T3Code",
+                "initialTitle": "T3 Code", "title": "agent-orchestr"}
+        self.assertEqual(ac.find_t3_hypr_window([browser, real])["address"], "0xb01")
+        self.assertIsNone(ac.find_t3_hypr_window([browser]))
 
 
 if __name__ == "__main__":

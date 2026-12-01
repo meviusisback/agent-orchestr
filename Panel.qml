@@ -130,11 +130,24 @@ Panel {
     if (list.length > 0) {
       var focusable = false
       var controllable = false
+      var blockedT3 = false
+      var blockedRemote = false
       for (var i = 0; i < list.length; i++) {
-        if (!list[i] || list[i].can_focus !== false) focusable = true
-        if (!list[i] || list[i].can_control !== false) controllable = true
+        var a = list[i]
+        if (!a || a.can_focus !== false) focusable = true
+        if (!a || a.can_control !== false) controllable = true
+        if (a && a.can_focus === false) {
+          var o = String(a.origin || "").toLowerCase()
+          if (o === "t3") blockedT3 = true
+          else blockedRemote = true
+        }
       }
-      if (!focusable) return "Remote sessions are read-only"
+      if (!focusable) {
+        // A windowless T3 server (documented, supported) leaves local threads
+        // non-focusable; that is not a remote read-only session.
+        if (blockedT3 && !blockedRemote) return "T3 Code threads are managed in T3 Code"
+        return "Remote sessions are read-only"
+      }
       if (!controllable) return "Click card to focus"
     }
     return "Click card to focus · ✕ to terminate"

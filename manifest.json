@@ -5,7 +5,7 @@
   "version": "1.1.9",
   "author": "meviusisback",
   "license": "MIT",
-  "description": "Live monitor and workspace orchestrator for AI coding agents (Herdr, T3 Code, OMP, Hermes, remote Hermes peers, Claude, Codex, OpenCode, Agy, Grok) in the Omarchy bar.",
+  "description": "Live monitor and workspace orchestrator for AI coding agents (Herdr, T3 Code, Orca, OMP, Hermes, remote Hermes peers, Claude, Codex, OpenCode, Agy, Grok) and local terminal windows in the Omarchy bar.",
   "kinds": [
     "bar-widget"
   ],
