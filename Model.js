@@ -30,6 +30,7 @@ function statusBadgeText(status) {
 function originColor(origin) {
   var o = String(origin || "").toLowerCase()
   if (o === "orca") return "#22D3EE"
+  if (o === "t3") return "#818CF8"
   if (o === "herdr_remote") return "#F97316"
   // Lime, not the teal #34D399: that sat CIELAB dE 9.1 from the DONE green
   // #10B981, so a completed peer card was green in four places at once. This is
@@ -43,6 +44,7 @@ function originColor(origin) {
 function originBadgeText(origin) {
   var o = String(origin || "").toLowerCase()
   if (o === "orca") return "ORCA"
+  if (o === "t3") return "T3 CODE"
   if (o === "herdr_remote") return "HERDR · REMOTE"
   if (o === "hermes_peer") return "PEER"
   if (o === "herdr_desktop") return "HERDR · GUI"
@@ -59,7 +61,7 @@ function originIcon(origin) {
   var o = String(origin || "").toLowerCase()
   if (o === "orca") return ""
   if (o === "hermes_peer") return ""  // the agent icon already renders hermes.svg
-  if (o.indexOf("desktop") >= 0) return "󰨇"
+  if (o === "t3" || o.indexOf("desktop") >= 0) return "󰨇"
   if (o === "terminal") return ""
   return "󰘦"
 }
@@ -80,6 +82,7 @@ function originSummaryText(agents) {
   var cliCount = 0
   var unknownCount = 0
   var orcaCount = 0
+  var t3Count = 0
   var peerCount = 0
 
   for (var i = 0; i < list.length; i++) {
@@ -87,6 +90,8 @@ function originSummaryText(agents) {
     var o = String(a.origin || "").toLowerCase()
     if (o === "orca") {
       orcaCount++
+    } else if (o === "t3") {
+      t3Count++
     } else if (o === "desktop") {
       desktopCount++
     } else if (o === "terminal") {
@@ -107,6 +112,9 @@ function originSummaryText(agents) {
   var parts = []
   if (herdrCount > 0) {
     parts.push(herdrCount + " on Herdr")
+  }
+  if (t3Count > 0) {
+    parts.push(t3Count + " on T3 Code")
   }
   if (peerCount > 0) {
     parts.push(peerCount + (peerCount === 1 ? " on a peer" : " on peers"))
@@ -144,6 +152,7 @@ function agentDisplayName(agent) {
 
 function agentIconPath(agent) {
   var a = String(agent || "").toLowerCase()
+  if (a === "pi") return "assets/icons/omp.svg"
   var known = ["omp", "hermes", "herdr", "claude", "codex", "opencode", "grok"]
   if (known.indexOf(a) >= 0) {
     return "assets/icons/" + a + ".svg"

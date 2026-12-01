@@ -129,10 +129,13 @@ Panel {
     var list = root.agents || []
     if (list.length > 0) {
       var focusable = false
+      var controllable = false
       for (var i = 0; i < list.length; i++) {
-        if (!list[i] || list[i].can_focus !== false) { focusable = true; break }
+        if (!list[i] || list[i].can_focus !== false) focusable = true
+        if (!list[i] || list[i].can_control !== false) controllable = true
       }
       if (!focusable) return "Remote sessions are read-only"
+      if (!controllable) return "Click card to focus"
     }
     return "Click card to focus · ✕ to terminate"
   }

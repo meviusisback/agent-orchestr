@@ -10,6 +10,7 @@ Discovers and manages AI agents across:
 """
 
 import ctypes
+from datetime import datetime, timezone
 import glob
 import http.client
 import ipaddress
@@ -58,6 +59,9 @@ HERMES_CREDENTIAL_MODE = 0o077
 # ~/.config/Hermes, and $HERMES_HOME only when it resolves strictly inside a
 # validated $HOME (an env-derived root may only widen from inside).
 HERMES_HOME_ENV = "HERMES_HOME"
+T3_HOME_ENV = "T3CODE_HOME"
+T3_RECENT_COMPLETED_SEC = 1800
+T3_MAX_CARDS = 32
 
 
 class ConfinedFileError(Exception):
@@ -4741,9 +4745,582 @@ def hermes_desktop_gui_child_pids(pid: int) -> List[int]:
     return kids
 
 
+def is_t3_process(cmd: str, argv: Optional[List[str]] = None) -> bool:
+    """True when a process belongs to T3 Code (desktop app, AppImage, server, or launcher)."""
+    text = cmd or ""
+    if not text and not argv:
+        return False
+    exe_name = os.path.basename(_hermes_executable_token(text, argv)).lower()
+    if exe_name in ("t3code", "t3-code", "t3-code.appimage"):
+        return True
+    if exe_name.startswith("t3-code") and exe_name.endswith(".appimage"):
+        return True
+    lowered = text.lower()
+    if any(marker in lowered for marker in ("com.t3tools.t3code", ".mount_t3-cod", "/t3code/t3code", "user-data-dir=")):
+        if "t3code" in lowered or "t3-cod" in lowered:
+            return True
+    if ("apps/server/dist/bin.mjs" in lowered or "apps/server/dist/process-launcher.mjs" in lowered) and (
+        "t3code" in lowered or "/.t3/" in lowered or "t3-cod" in lowered
+    ):
+        return True
+    return False
+
+
+def is_t3_server_process(cmd: str, argv: Optional[List[str]] = None) -> bool:
+    """True for a live T3 Code desktop app or server root process (not helpers/renderers)."""
+    if not is_t3_process(cmd, argv):
+        return False
+    lowered = (cmd or "").lower()
+    if "--type=" in lowered:
+        return False
+    if any(skip in lowered for skip in ("acp-mcp-bridge", "acp-mcp-call", "crashpad", "process-launcher.mjs", "t3-resource-monitor")):
+        return False
+    return True
+
+
+def find_t3_hypr_window(clients: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return the Hyprland window for T3 Code, if one is open."""
+    for c in clients:
+        cls = (c.get("class") or "").lower()
+        init_cls = (c.get("initialClass") or "").lower()
+        init_title = (c.get("initialTitle") or "").lower()
+        if cls in ("com.t3tools.t3code", "t3code", "t3-code") or init_cls in ("com.t3tools.t3code", "t3code", "t3-code"):
+            return c
+        if init_title.startswith("t3 code"):
+            return c
+    return None
+
+
+def _validate_t3_db_file(
+    path: str,
+    trust_root: str,
+    uid: Optional[int] = None,
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Optional[str]:
+    """Validate that a T3 SQLite DB path is a regular, non-symlink, owner-trusted file."""
+    if not path or not os.path.isabs(path) or not trust_root or not os.path.isabs(trust_root):
+        return None
+    own = os.getuid() if uid is None else uid
+    trusted_uids: Sequence[int] = (own, 0) if ancestor_uids is None else tuple(ancestor_uids)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_uid != own:
+        return None
+    if stat.S_IMODE(st.st_mode) & HERMES_CONFINE_MODE:
+        return None
+    real = os.path.realpath(path)
+    real_root = os.path.realpath(trust_root)
+    if not _within(real, real_root):
+        return None
+    if not _chain_trusted(real, trusted_uids, real_root):
+        return None
+    return real
+
+
+def t3_state_db_path(
+    uid: Optional[int] = None,
+    home: Optional[str] = None,
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Optional[str]:
+    """Return the validated path to T3 Code's statev2.sqlite, or None if absent/untrusted."""
+    own = os.getuid() if uid is None else uid
+    base = validated_home(own, ancestor_uids) if home is None else home
+    if not base:
+        return None
+    candidates: List[str] = []
+    declared = os.environ.get(T3_HOME_ENV) or ""
+    if declared and os.path.isabs(declared):
+        real_decl = os.path.realpath(declared)
+        if real_decl != base and _within(real_decl, base):
+            candidates.append(os.path.join(real_decl, "userdata", "statev2.sqlite"))
+            candidates.append(os.path.join(real_decl, "statev2.sqlite"))
+    candidates.append(os.path.join(base, ".t3", "userdata", "statev2.sqlite"))
+    for cand in candidates:
+        valid = _validate_t3_db_file(cand, base, own, ancestor_uids)
+        if valid:
+            return valid
+    return None
+
+
+def _parse_iso_timestamp(value: Any) -> Optional[float]:
+    """Parse an ISO-8601 timestamp string into a UTC POSIX epoch float."""
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _safe_json_dict(raw: Any) -> Dict[str, Any]:
+    """Parse a JSON string into a dict, returning {} on any failure."""
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def normalize_t3_provider(provider: Any, driver: Any = None) -> Tuple[str, str]:
+    """Map a T3 Code provider/driver name to (agent_key, display_name)."""
+    for candidate in (provider, driver):
+        raw = str(candidate or "").strip().lower()
+        if not raw:
+            continue
+        if raw in ("antigravity", "agy"):
+            return "agy", "Agy"
+        if raw == "opencode":
+            return "opencode", "OpenCode"
+        if raw in ("claude", "claude-code", "claude_code", "claudeagent", "anthropic"):
+            return "claude", "Claude"
+        if raw in ("codex", "openai"):
+            return "codex", "Codex"
+        if raw == "omp":
+            return "omp", "OMP"
+        if raw == "pi":
+            return "pi", "Pi"
+        if raw == "hermes":
+            return "hermes", "Hermes"
+        if raw == "grok":
+            return "grok", "Grok"
+        if raw == "cursor":
+            return "cursor", "Cursor"
+        if raw in ("gemini", "gemini-cli"):
+            return "gemini", "Gemini"
+        sanitized = re.sub(r"[^a-z0-9_-]", "", raw)
+        if sanitized:
+            return sanitized, sanitized.capitalize()
+    return "agent", "Agent"
+
+
+def _t3_waiting_detail(req_row: Optional[Dict[str, Any]], waiting_items: List[Dict[str, Any]]) -> str:
+    """Build a concise waiting prompt detail line from T3 runtime request / turn item."""
+    for item in waiting_items:
+        itype = (item.get("type") or "").lower()
+        payload = _safe_json_dict(item.get("payload_json"))
+        if itype == "user_input_request":
+            questions = payload.get("questions")
+            if isinstance(questions, list) and questions:
+                q0 = questions[0] if isinstance(questions[0], dict) else {}
+                header = (q0.get("header") or "").strip()
+                qtext = extract_first_line(str(q0.get("question") or ""), 120)
+                if header and qtext:
+                    return f"{header}: {qtext}"
+                if qtext:
+                    return qtext
+                if header:
+                    return f"Input needed: {header}"
+            return "Waiting for your input"
+        if itype == "secret_request":
+            label = (payload.get("label") or payload.get("title") or "").strip()
+            return f"Secret required: {label}" if label else "Waiting for secret"
+        if itype == "link_request":
+            title = (payload.get("title") or "").strip()
+            return title or "Waiting to link environment"
+        title = (payload.get("title") or "").strip()
+        if title:
+            return title
+
+    if req_row:
+        kind = (req_row.get("kind") or "").lower()
+        if "approval" in kind:
+            return "Approval required"
+        if "secret" in kind:
+            return "Waiting for secret"
+        if "input" in kind:
+            return "Waiting for your input"
+    return "Waiting for your input"
+
+
+def _t3_working_detail(run_status: str, running_items: List[Dict[str, Any]]) -> str:
+    """Build a concise active tool/activity detail line for a running T3 turn."""
+    for item in running_items:
+        itype = (item.get("type") or "").lower()
+        payload = _safe_json_dict(item.get("payload_json"))
+        title = (payload.get("title") or "").strip()
+        if itype == "command_execution":
+            if title and title.lower() not in ("ran command", "command", "run command"):
+                return title
+            cmd_in = payload.get("input")
+            if isinstance(cmd_in, str) and cmd_in.strip():
+                return f"Running: {extract_first_line(cmd_in, 100)}"
+            if isinstance(cmd_in, dict):
+                cmd_str = cmd_in.get("command") or cmd_in.get("CommandLine") or ""
+                if isinstance(cmd_str, str) and cmd_str.strip():
+                    return f"Running: {extract_first_line(cmd_str, 100)}"
+            return "Running command…"
+        if itype == "file_change":
+            fname = payload.get("fileName") or payload.get("path") or ""
+            if isinstance(fname, str) and fname.strip():
+                return f"Editing {os.path.basename(fname.strip())}"
+            return title or "Editing file…"
+        if itype == "file_search":
+            return title or "Searching files…"
+        if itype == "web_search":
+            return title or "Searching web…"
+        if itype == "dynamic_tool":
+            if title:
+                return title
+            tname = payload.get("toolName") or ""
+            return f"Running {tname}…" if tname else "Running tool…"
+        if itype == "subagent":
+            return f"Subagent: {title}" if title else "Running subagent…"
+        if itype == "assistant_message":
+            text = payload.get("text")
+            if isinstance(text, str) and text.strip():
+                return extract_first_line(text, 120)
+            return "Responding…"
+        if itype == "reasoning":
+            return "Thinking…"
+
+    if run_status == "queued":
+        return "Queued"
+    if run_status == "preparing":
+        return "Preparing workspace…"
+    if run_status == "starting":
+        return "Starting agent…"
+    return "Working…"
+
+
+def _t3_completed_detail(cur: sqlite3.Cursor, thread_id: str, run_id: Optional[str]) -> str:
+    """Fetch a concise summary from the latest assistant message of a completed T3 run."""
+    try:
+        if run_id:
+            row = cur.execute(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+                "WHERE thread_id = ? AND run_id = ? AND type = 'assistant_message' "
+                "ORDER BY ordinal DESC LIMIT 1;",
+                (thread_id, run_id),
+            ).fetchone()
+        else:
+            row = cur.execute(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+                "WHERE thread_id = ? AND type = 'assistant_message' "
+                "ORDER BY ordinal DESC LIMIT 1;",
+                (thread_id,),
+            ).fetchone()
+        if row:
+            payload = _safe_json_dict(row["payload_json"])
+            text = payload.get("text")
+            if isinstance(text, str) and text.strip():
+                line = extract_first_line(text, 120)
+                if line:
+                    return line
+    except Exception:
+        pass
+    return "Task completed"
+
+
+def _t3_error_detail(cur: sqlite3.Cursor, thread_id: str, run_id: Optional[str], ps_payload: Dict[str, Any]) -> str:
+    """Fetch a concise error message for a failed T3 run."""
+    try:
+        if run_id:
+            row = cur.execute(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+                "WHERE thread_id = ? AND run_id = ? AND type = 'error' "
+                "ORDER BY ordinal DESC LIMIT 1;",
+                (thread_id, run_id),
+            ).fetchone()
+            if row:
+                payload = _safe_json_dict(row["payload_json"])
+                failure = payload.get("failure") if isinstance(payload.get("failure"), dict) else {}
+                msg = failure.get("message") or payload.get("title") or ""
+                if isinstance(msg, str) and msg.strip():
+                    return extract_first_line(msg, 120)
+    except Exception:
+        pass
+    last_err = ps_payload.get("lastError")
+    if isinstance(last_err, str) and last_err.strip():
+        return extract_first_line(last_err, 120)
+    return "Run failed"
+
+
+def read_t3_agents(
+    db_path: Optional[str] = None,
+    t3_win: Optional[Dict[str, Any]] = None,
+    t3_pid: Optional[int] = None,
+    now: Optional[float] = None,
+    trust_root: Optional[str] = None,
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    """Read live T3 Code thread status from statev2.sqlite (read-only).
+
+    Returns ``(db_readable, cards)``. ``db_readable`` is True only when a
+    validated v2 database was opened and queried cleanly, which lets the
+    standalone scanner drop raw T3 child processes without duplicating them.
+    """
+    if db_path is not None:
+        root = trust_root if trust_root is not None else os.path.dirname(os.path.abspath(db_path))
+        real_db = _validate_t3_db_file(db_path, root)
+    else:
+        real_db = t3_state_db_path()
+    if not real_db:
+        return False, []
+
+    now_ts = time.time() if now is None else float(now)
+    cutoff_iso = datetime.fromtimestamp(now_ts - T3_RECENT_COMPLETED_SEC, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        db_uri = f"file:{quote(real_db, safe='/')}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("PRAGMA query_only = ON;")
+        cur.execute("PRAGMA busy_timeout = 300;")
+
+        has_v2 = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_v2_projection_threads' LIMIT 1;"
+        ).fetchone()
+        if not has_v2:
+            return False, []
+
+        active_run_tids: Set[str] = {
+            r["thread_id"]
+            for r in cur.execute(
+                "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs "
+                "WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting') LIMIT 64;"
+            )
+            if r["thread_id"]
+        }
+
+        pending_reqs: Dict[str, Dict[str, Any]] = {}
+        try:
+            for r in cur.execute(
+                "SELECT thread_id, kind, created_at, payload_json FROM orchestration_v2_projection_runtime_requests "
+                "WHERE status = 'pending' AND resolved_at IS NULL ORDER BY created_at DESC LIMIT 64;"
+            ):
+                tid = r["thread_id"]
+                if tid and tid not in pending_reqs:
+                    pending_reqs[tid] = dict(r)
+        except Exception:
+            pass
+
+        active_items_by_tid: Dict[str, List[Dict[str, Any]]] = {}
+        try:
+            for r in cur.execute(
+                "SELECT thread_id, run_id, ordinal, type, status, payload_json "
+                "FROM orchestration_v2_projection_turn_items "
+                "WHERE status IN ('pending', 'running', 'waiting') "
+                "ORDER BY thread_id, ordinal DESC LIMIT 128;"
+            ):
+                tid = r["thread_id"]
+                if tid:
+                    active_items_by_tid.setdefault(tid, []).append(dict(r))
+        except Exception:
+            pass
+
+        live_ps_by_tid: Dict[str, Dict[str, Any]] = {}
+        try:
+            for r in cur.execute(
+                "SELECT provider_session_id, thread_id, provider, driver, status, updated_at, payload_json "
+                "FROM orchestration_v2_projection_provider_sessions "
+                "WHERE status != 'stopped' ORDER BY updated_at DESC LIMIT 64;"
+            ):
+                tid = r["thread_id"]
+                if tid and tid not in live_ps_by_tid:
+                    live_ps_by_tid[tid] = dict(r)
+        except Exception:
+            pass
+
+        recent_tids: Set[str] = {
+            r["thread_id"]
+            for r in cur.execute(
+                "SELECT thread_id FROM orchestration_v2_projection_threads "
+                "WHERE deleted_at IS NULL AND archived_at IS NULL AND updated_at >= ? "
+                "ORDER BY updated_at DESC LIMIT 32;",
+                (cutoff_iso,),
+            )
+            if r["thread_id"]
+        }
+
+        candidate_tids = [
+            tid for tid in (active_run_tids | set(pending_reqs) | set(active_items_by_tid) | set(live_ps_by_tid) | recent_tids)
+            if tid and not str(tid).startswith("thread:subagent:")
+        ][:64]
+
+        if not candidate_tids:
+            return True, []
+
+        if t3_win:
+            ws_obj = t3_win.get("workspace") if isinstance(t3_win.get("workspace"), dict) else {}
+            ws_id = str(ws_obj.get("name") or ws_obj.get("id") or "1")
+            workspace_name = f"Desktop {ws_id}"
+            win_title = str(t3_win.get("title") or "")
+            win_is_focused = t3_win.get("focusHistoryID") == 0
+            can_focus = True
+        else:
+            workspace_name = "T3 Code"
+            win_title = ""
+            win_is_focused = False
+            can_focus = False
+
+        cards: List[Dict[str, Any]] = []
+        for tid in candidate_tids:
+            try:
+                t_row = cur.execute(
+                    "SELECT t.thread_id, t.project_id, t.title, t.default_provider, t.updated_at, "
+                    "       t.archived_at, t.deleted_at, t.payload_json, "
+                    "       p.title AS project_title, p.workspace_root AS project_root "
+                    "FROM orchestration_v2_projection_threads t "
+                    "LEFT JOIN projection_projects p ON p.project_id = t.project_id "
+                    "WHERE t.thread_id = ? LIMIT 1;",
+                    (tid,),
+                ).fetchone()
+                if not t_row or t_row["deleted_at"] is not None or t_row["archived_at"] is not None:
+                    continue
+
+                t_payload = _safe_json_dict(t_row["payload_json"])
+                lineage = t_payload.get("lineage") if isinstance(t_payload.get("lineage"), dict) else {}
+                if lineage.get("relationshipToParent") == "subagent" or lineage.get("parentThreadId"):
+                    continue
+
+                settled_at = t_payload.get("settledAt")
+                snoozed_until = _parse_iso_timestamp(t_payload.get("snoozedUntil"))
+                is_snoozed = bool(snoozed_until and snoozed_until > now_ts)
+
+                run_row = cur.execute(
+                    "SELECT run_id, ordinal, provider, status, requested_at, completed_at, payload_json "
+                    "FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY ordinal DESC LIMIT 1;",
+                    (tid,),
+                ).fetchone()
+                run_status = (run_row["status"] or "").lower() if run_row else ""
+                run_id = run_row["run_id"] if run_row else None
+                run_completed_ts = _parse_iso_timestamp(run_row["completed_at"]) if run_row else None
+                run_payload = _safe_json_dict(run_row["payload_json"]) if run_row else {}
+
+                pending_req = pending_reqs.get(tid)
+                t_items = active_items_by_tid.get(tid, [])
+                waiting_items = [it for it in t_items if (it.get("status") or "").lower() == "waiting"]
+                running_items = [it for it in t_items if (it.get("status") or "").lower() in ("running", "pending")]
+
+                ps_row = live_ps_by_tid.get(tid)
+                ps_payload = _safe_json_dict(ps_row.get("payload_json")) if ps_row else {}
+                ps_status = (ps_row.get("status") or "").lower() if ps_row else ""
+                ps_is_shared = (":shared" in str(ps_row.get("provider_session_id") or "")) if ps_row else False
+
+                is_run_active = run_status in ("queued", "preparing", "starting", "running", "waiting")
+                is_waiting = bool(pending_req or waiting_items or run_status == "waiting" or ps_status == "waiting")
+                is_recent_completion = (
+                    run_completed_ts is not None
+                    and (now_ts - run_completed_ts) <= T3_RECENT_COMPLETED_SEC
+                    and (now_ts - run_completed_ts) >= -60
+                )
+
+                has_question = False
+                if is_waiting:
+                    status = "waiting"
+                    has_question = True
+                    detail_raw = _t3_waiting_detail(pending_req, waiting_items)
+                elif is_run_active:
+                    status = "working"
+                    detail_raw = _t3_working_detail(run_status, running_items)
+                elif run_status == "failed" and not settled_at and not is_snoozed and (is_recent_completion or ps_row):
+                    status = "error"
+                    detail_raw = _t3_error_detail(cur, tid, run_id, ps_payload)
+                elif run_status == "completed" and not settled_at and not is_snoozed and is_recent_completion:
+                    status = "completed"
+                    detail_raw = _t3_completed_detail(cur, tid, run_id)
+                elif ps_row and not ps_is_shared and not is_snoozed:
+                    status = "idle"
+                    detail_raw = "Ready for prompt"
+                else:
+                    continue
+
+                provider_name = (
+                    (run_row["provider"] if run_row and run_row["provider"] else None)
+                    or t_row["default_provider"]
+                    or (ps_row.get("provider") if ps_row else None)
+                )
+                driver_name = ps_row.get("driver") if ps_row else None
+                agent_type, agent_display = normalize_t3_provider(provider_name, driver_name)
+
+                run_ms = run_payload.get("modelSelection") if isinstance(run_payload.get("modelSelection"), dict) else {}
+                t_ms = t_payload.get("modelSelection") if isinstance(t_payload.get("modelSelection"), dict) else {}
+                raw_model = run_ms.get("model") or t_ms.get("model") or ps_payload.get("model") or ""
+                model_name = clean_model_name(raw_model)
+
+                worktree_path = t_payload.get("worktreePath") or ""
+                cwd = (
+                    (worktree_path if isinstance(worktree_path, str) else "")
+                    or (t_row["project_root"] or "")
+                    or (ps_payload.get("cwd") if isinstance(ps_payload.get("cwd"), str) else "")
+                )
+                proj_title = (t_row["project_title"] or "").strip()
+                repo_name = (
+                    proj_title if proj_title and proj_title.lower() != "no project"
+                    else (os.path.basename(cwd.rstrip("/")) if cwd else "")
+                )
+                clean_cwd = shorten_path(cwd)
+
+                raw_title = (t_row["title"] or "").strip()
+                effective_title = redact_secrets(raw_title) if raw_title else (
+                    f"{agent_display} in {repo_name}" if repo_name else f"{agent_display} session"
+                )
+                detail_display = redact_secrets(detail_raw) if detail_raw else clean_cwd
+
+                branch = t_payload.get("branch") if isinstance(t_payload.get("branch"), str) else ""
+                tab_name = branch.strip() if branch.strip() else "T3 Code"
+                focused = bool(win_is_focused and raw_title and raw_title in win_title)
+
+                cards.append({
+                    "pane_id": f"t3:{tid}",
+                    "pid": t3_pid,
+                    "origin": "t3",
+                    "origin_label": "T3 Code",
+                    "agent": agent_type,
+                    "agent_display": agent_display,
+                    "status": status,
+                    "title": effective_title,
+                    "detail": detail_display,
+                    "cwd": clean_cwd,
+                    "repo": repo_name,
+                    "workspace": workspace_name,
+                    "tab": tab_name,
+                    "pane_label": "",
+                    "focused": focused,
+                    "model": model_name,
+                    "session_path": "",
+                    "has_question": has_question,
+                    "can_focus": can_focus,
+                    "can_control": False,
+                })
+                if len(cards) >= T3_MAX_CARDS:
+                    break
+            except Exception:
+                continue
+
+        return True, cards
+    except Exception:
+        return False, []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
     """Discover AI agents running in normal terminal windows outside of Herdr."""
     standalone = []
+    t3_fallback_standalone = []
+    t3_server_pid: Optional[int] = None
 
     for p in glob.glob("/proc/[0-9]*"):
         try:
@@ -4753,10 +5330,16 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                 continue
             cmd = info["cmd"]
 
+            if is_t3_server_process(cmd, info.get("argv")):
+                if t3_server_pid is None:
+                    t3_server_pid = pid
+                continue
+
             ancestors = get_process_ancestors(pid)
             ancestor_pids = [a["pid"] for a in ancestors]
 
             is_in_herdr = any(hp in ancestor_pids for hp in herdr_server_pids)
+            is_in_t3 = any(is_t3_process(a["cmd"], a.get("argv")) for a in ancestors)
             is_broker_child = any(
                 "daemon_broker" in a["cmd"] or "__omp_worker" in a["cmd"] or "runner-" in a["cmd"]
                 for a in ancestors
@@ -4963,7 +5546,13 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                 detail_display = detail_text or clean_cwd
                 effective_status = status_override or ("working" if info.get("state") in ("R", "D") else "idle")
 
-                standalone.append({
+                target_bucket = t3_fallback_standalone if is_in_t3 else standalone
+                if is_in_t3 and t3_server_pid is None:
+                    t3_anc = next((a for a in ancestors if is_t3_process(a["cmd"], a.get("argv"))), None)
+                    if t3_anc:
+                        t3_server_pid = t3_anc["pid"]
+
+                target_bucket.append({
                     "pane_id": pane_id,
                     "pid": pid,
                     "origin": "terminal",
@@ -4985,6 +5574,22 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                 })
         except Exception:
             continue
+
+    if t3_server_pid is not None:
+        t3_win = find_t3_hypr_window(get_hypr_clients())
+        effective_t3_pid = (
+            t3_win.get("pid")
+            if isinstance(t3_win, dict) and isinstance(t3_win.get("pid"), int)
+            else t3_server_pid
+        )
+        t3_db_ok, t3_cards = read_t3_agents(t3_win=t3_win, t3_pid=effective_t3_pid)
+        if t3_db_ok:
+            standalone.extend(t3_cards)
+        else:
+            standalone.extend(t3_fallback_standalone)
+    else:
+        standalone.extend(t3_fallback_standalone)
+
     return standalone
 
 
@@ -5700,6 +6305,19 @@ def focus_pane(target_id: str) -> Dict[str, Any]:
 
     clients = get_hypr_clients()
 
+    # 0. T3 Code desktop window
+    if target_id.startswith("t3:"):
+        t3_win = find_t3_hypr_window(clients)
+        if t3_win:
+            focus_hypr_window(t3_win)
+            return {
+                "ok": True,
+                "target": target_id,
+                "focused_window": t3_win.get("title", "T3 Code"),
+                "workspace": t3_win.get("workspace", {}).get("id"),
+            }
+        return {"ok": False, "error": "T3 Code window not found"}
+
     # 1. Hermes Desktop GUI window
     if target_id.startswith("desktop:hermes:") or target_id.startswith("desktop:") or target_id == "w1:p4":
         hermes_win = next(
@@ -5871,6 +6489,8 @@ def kill_target(target_id: str) -> Dict[str, Any]:
         return {"ok": False, "error": "Remote Hermes peer sessions are read-only"}
     if target_id.startswith("herdr-remote:"):
         return {"ok": False, "error": "Remote Herdr targets are read-only"}
+    if target_id.startswith("t3:"):
+        return {"ok": False, "error": "T3 Code threads are managed inside T3 Code"}
 
     env = get_hypr_env()
 
