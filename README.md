@@ -2,7 +2,7 @@
 
 # Agent Orchestrator
 
-**Live status, active tasks and one-click workspace switching for AI coding agents — Herdr, OMP, Hermes, Claude, Codex, OpenCode, Agy and Grok — right in the Omarchy bar.**
+**Live status, active tasks and one-click workspace switching for AI coding agents — Herdr, T3 Code, OMP, Hermes, Claude, Codex, OpenCode, Agy and Grok — right in the Omarchy bar.**
 
 [![License: MIT](https://img.shields.io/github/license/meviusisback/agent-orchestr)](LICENSE)
 ![Linux](https://img.shields.io/badge/linux-supported-1793d1)
@@ -18,8 +18,8 @@ When several AI coding agents work at once — across terminals, Herdr panes and
 
 ## Features
 
-- **Live multi-source tracking** — Herdr panes from both generations (0.9 `herdr.sock` snapshots, local and remote machines, and 0.1 `herdr-core` JSON-RPC rosters, which are local-only), **remote Hermes peers** (gateways registered with `hermes peer add`, read-only), standalone terminal windows (Ghostty, Foot, Kitty, Alacritty, WezTerm), **OMP** sessions (`~/.omp/agent/sessions/`), **Hermes** CLI and Desktop app databases (`~/.hermes/state.db`), and **Grok** Build TUI sessions (`$GROK_HOME/active_sessions.json` + `events.jsonl`).
-- **One-click workspace & window switching** — click any agent card to switch Hyprland workspaces and focus the exact terminal window, Herdr pane or Hermes Desktop window.
+- **Live multi-source tracking** — Herdr panes from both generations (0.9 `herdr.sock` snapshots, local and remote machines, and 0.1 `herdr-core` JSON-RPC rosters, which are local-only), **T3 Code** live threads (`~/.t3/userdata/statev2.sqlite`, read-only), **remote Hermes peers** (gateways registered with `hermes peer add`, read-only), standalone terminal windows (Ghostty, Foot, Kitty, Alacritty, WezTerm), **OMP** sessions (`~/.omp/agent/sessions/`), **Hermes** CLI and Desktop app databases (`~/.hermes/state.db`), and **Grok** Build TUI sessions (`$GROK_HOME/active_sessions.json` + `events.jsonl`).
+- **One-click workspace & window switching** — click any agent card to switch Hyprland workspaces and focus the exact terminal window, Herdr pane, T3 Code window or Hermes Desktop window.
 - **Visual status bar display** — `Icon` mode (orchestrator glyph with an activity badge that pulses while agents work), `Status` mode (real-time ticker of active tasks), `Compact` mode (live counts like `4 ag · 1 busy`, `3 done`).
 - **Interactive popup panel** — smart filter tabs (`All`, `Working`, `Waiting`, `Done`, `Idle`); rich cards with model tags, latest human prompt, real-time tool execution, repo/working-directory breadcrumbs and session indicators; terminate agent processes or close Herdr panes from card buttons.
 - **Privacy first** — automatic redaction of API keys and tokens in prompts, detail lines and error text (terminal and tab titles are shown exactly as the terminal sets them); optional `privacyHidePrompts` hides all task text in bar and cards (counts, status, repo and workspace only) for screen sharing.
@@ -77,7 +77,7 @@ omarchy shell meviusisback.agent-orchestr refresh  # force live refresh
 
 - Omarchy with Hyprland and the Quickshell shell
 - `python3` (collector uses the standard library plus `http.client`)
-- One or more agent runtimes to watch: Herdr, OMP, Hermes CLI/Desktop, Claude Code, Codex, Grok — standalone terminal windows are picked up with nothing installed
+- One or more agent runtimes to watch: Herdr, T3 Code, OMP, Hermes CLI/Desktop, Claude Code, Codex, OpenCode, Agy, Grok — standalone terminal windows are picked up with nothing installed
 - Optional: `hermes` CLI (peer registration), `herdr` CLI (remote machines), the Claude Code status hook below for real Claude working/waiting/completed states
 
 ## Configuration
@@ -91,6 +91,8 @@ omarchy shell meviusisback.agent-orchestr refresh  # force live refresh
 | `privacyHidePrompts` | `false` | Hide agent task/prompt text in bar and cards (counts, status, repo, workspace only) |
 
 **Herdr generations:** the 0.9 server is read from `~/.config/herdr/herdr.sock` (`session.snapshot`, plus per-session sockets under `~/.config/herdr/sessions/`); the 0.1 generation is read from its `herdr-core` socket under `$XDG_RUNTIME_DIR/herdr-core/` (or `HC_SOCKET`) through `terminal.list`. A 0.1 terminal is shown as an agent only when the program it runs is a recognized agent; shells are skipped and finished terminals dropped. Its status comes from the OSC 7501 record the core stores in `status`, and an agent that never writes one still appears with its status inferred from its session transcript. Clicking a 0.1 card runs `herdr-app do pane.focus --terminal=<address>` and focuses the Herdr window; ✕ sends `terminal.kill` to the core that owns the terminal — a card names its core, because terminal addresses are allocated per core.
+
+**T3 Code:** when a live T3 Code app or server process is running, the collector reads `~/.t3/userdata/statev2.sqlite` (or `$T3CODE_HOME` when strictly inside `$HOME`) read-only (`?mode=ro`, `PRAGMA query_only = ON`) after verifying regular-file ownership and directory confinement. Active runs report `working` with live tool/command/file activity, pending runtime requests and waiting turn items report `waiting` (`PROMPT`) with the question or prompt label, recently completed unsettled threads report `completed` (`DONE ✓`) for 30 minutes, failed unsettled runs report `error`, and warm dedicated provider sessions report `idle`. Deleted, archived, snoozed and subagent threads are skipped, and provider subprocesses spawned under T3 Code (`agy`, `opencode`, `claude`, `codex`, `pi`, `omp`) are deduplicated so they never appear as duplicate idle terminal cards. Clicking a T3 Code card switches to and focuses the T3 Code window; threads are managed inside T3 Code so cards hide the ✕ terminate button and `kill` refuses `t3:` targets.
 
 **Remote sources (read-only — no focus, no terminate; those windows aren't on this desktop):**
 
@@ -110,9 +112,9 @@ then merge its `PreToolUse`, `UserPromptSubmit`, `Notification`, `Stop`, `Subage
 
 ## How it works
 
-`agent_ctl.py` collects every source into one JSON snapshot per tick — local processes/terminals, Herdr sockets, OMP sessions, Hermes databases (read-only `?mode=ro`), Claude hook files (trusted only with a known status + fresh timestamp), Grok roster/events through one guarded reader (ownership, symlink, size and budget checks; anything planted degrades to "no detail", never a wrong card) — and `Panel.qml` renders bar and cards from it. Prompts, detail lines and error text pass secret redaction (API keys, tokens, the peer key itself) before they reach the panel; terminal and tab titles are displayed exactly as the terminal sets them. Everything renders as `Text.PlainText`, never rich text; peer transport uses `http.client` with the system CA bundle, bounded responses and a watchdog deadline per peer. The Orca probe carries one wall-clock budget per tick, clamped under the panel's 18 s watchdog with time held back for its own cleanup. Each probe records its own process group in a validated, owner-only `$XDG_RUNTIME_DIR` file (one record per collector, keyed by pid **and** start time, so a recycled pid cannot clobber an unreaped record); the next probe reaps only groups whose collector is gone, never a live sibling probe's in-flight group. A zero exit with empty or unparseable output still counts as a failed call whose helpers are killed, while a well-formed non-success reply is a clean teardown that serves last-known-good without touching a runtime helper.
+`agent_ctl.py` collects every source into one JSON snapshot per tick — local processes/terminals, Herdr sockets, T3 Code state (`statev2.sqlite`, read-only `?mode=ro` with ownership/symlink/confinement checks), OMP sessions, Hermes databases (read-only `?mode=ro`), Claude hook files (trusted only with a known status + fresh timestamp), Grok roster/events through one guarded reader (ownership, symlink, size and budget checks; anything planted degrades to "no detail", never a wrong card) — and `Panel.qml` renders bar and cards from it. Prompts, detail lines and error text pass secret redaction (API keys, tokens, the peer key itself) before they reach the panel; terminal and tab titles are displayed exactly as the terminal sets them. Everything renders as `Text.PlainText`, never rich text; peer transport uses `http.client` with the system CA bundle, bounded responses and a watchdog deadline per peer. The Orca probe carries one wall-clock budget per tick, clamped under the panel's 18 s watchdog with time held back for its own cleanup. Each probe records its own process group in a validated, owner-only `$XDG_RUNTIME_DIR` file (one record per collector, keyed by pid **and** start time, so a recycled pid cannot clobber an unreaped record); the next probe reaps only groups whose collector is gone, never a live sibling probe's in-flight group. A zero exit with empty or unparseable output still counts as a failed call whose helpers are killed, while a well-formed non-success reply is a clean teardown that serves last-known-good without touching a runtime helper.
 
-Verify with the hermetic suites (no network, no `hyprctl`, no real `~/.grok` or `~/.hermes`; the peer suite serving only a loopback `http.server`):
+Verify with the hermetic suites (no network, no `hyprctl`, no real `~/.grok`, `~/.hermes` or `~/.t3`; the peer suite serving only a loopback `http.server`):
 
 ```bash
 python3 tests/test_grok_sessions.py       # Grok collector fixtures
@@ -124,6 +126,7 @@ python3 tests/test_hermes_activity.py
 python3 tests/test_remote_sources.py
 python3 tests/test_orca_cli_bounds.py      # Orca CLI bounds, tick budget, group kill, orphan reap, PDEATHSIG
 python3 tests/test_audit_hardening.py      # peer header deadline, Claude hook status confined reads
+python3 tests/test_t3_agents.py            # T3 Code thread states, redaction, confinement, dedup, focus/kill
 ```
 
 ## Removal

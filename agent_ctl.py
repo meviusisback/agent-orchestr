@@ -7,6 +7,7 @@ Discovers and manages AI agents across:
 3. Hermes Desktop GUI instances (Electron app)
 4. Grok Build TUI sessions ($GROK_HOME/active_sessions.json + events.jsonl)
 5. Remote Hermes peers (gateways registered with `hermes peer add`, read-only)
+6. T3 Code live threads (~/.t3/userdata/statev2.sqlite, read-only)
 """
 
 import ctypes
