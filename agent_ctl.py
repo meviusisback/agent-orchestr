@@ -88,7 +88,11 @@ T3_MAX_TEXT_CHARS = 2048
 # progress handler every N VM steps; returning non-zero ABORTS the statement.
 # Budget the collector's own work, not the friend's, so a slow disk or a busy
 # WAL still gets its full allowance but a runaway query dies inside the tick.
-T3_QUERY_STEP_BUDGET = 20000   # VM instructions between deadline checks
+# VM steps between deadline checks. SQLite rounds this internally, so the
+# effective granularity is coarser than the number suggests; 1000 keeps the
+# check near-instant on a multi-second query (~34k callbacks per 2M-row
+# recursion) while adding nothing measurable to an honest 3 ms read.
+T3_QUERY_STEP_BUDGET = 1000    # VM instructions between deadline checks
 T3_QUERY_SECONDS = 4.0         # wall clock allowed for the whole read
 
 

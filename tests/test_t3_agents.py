@@ -930,7 +930,7 @@ class TestT3StateReader(unittest.TestCase):
         conn.execute("DROP TABLE projection_projects;")
         conn.execute(
             "CREATE VIEW projection_projects AS "
-            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 100000000) "
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3000000) "
             "SELECT 'p1' AS project_id, 'proj-' || max(x) AS title, '/r' AS workspace_root FROM n;"
         )
         conn.execute(
@@ -946,11 +946,27 @@ class TestT3StateReader(unittest.TestCase):
         conn.commit()
         conn.close()
 
+        # Run the collector with a tiny deadline so the test is fast, but keep it
+        # ABOVE zero so the abort still has to come from the progress handler
+        # firing and not from the budget being spent before the first query.
         started = time.monotonic()
-        ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        with mock.patch.object(ac, "T3_QUERY_SECONDS", 0.05):
+            ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
         elapsed = time.monotonic() - started
-        self.assertLess(elapsed, ac.T3_QUERY_SECONDS + 6,
-                        "the deadline did not abort a pathological query")
+        self.assertLess(elapsed, 2.0, "a tiny deadline did not abort a pathological query")
+        # An aborted read must report unreadable so the caller falls back to raw
+        # T3 process cards, never a partial or blank panel.
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+
+        # Non-vacuity: the same DB does NOT complete quickly without the deadline,
+        # so the assertion above is testing the deadline, not a cheap query.
+        with mock.patch.object(ac, "T3_QUERY_SECONDS", 10 ** 6):
+            started = time.monotonic()
+            ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+            unlimited = time.monotonic() - started
+        self.assertGreater(unlimited, elapsed * 3,
+                           "the query was cheap without the deadline too: test proves nothing")
 
     def test_repeated_reads_do_not_leak_descriptors(self):
         """open_t3_db_fd hands back an fd; every path must close it."""
