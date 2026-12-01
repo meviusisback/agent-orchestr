@@ -72,7 +72,24 @@ T3_MAX_ROW_BYTES = 4 * 1024 * 1024
 # A per-row cap alone does not bound the tick: 128 active rows x 4 MiB is 512
 # MiB of Python before the panel ever sees it. Budget the whole read instead, so
 # a hostile DB costs a bounded slice of RAM no matter how many rows it holds.
-T3_MAX_TOTAL_BYTES = 16 * 1024 * 1024
+# Per-category, not one shared pool: a single counter let a busy category eat the
+# whole allowance and drop another's remainder, which could hide the one card
+# awaiting input. These caps sum to a bounded total with no cross-starvation.
+T3_MAX_ITEMS_BYTES = 16 * 1024 * 1024      # turn items (feed the detail line)
+T3_MAX_REQS_BYTES = 2 * 1024 * 1024        # pending runtime requests
+T3_MAX_SESSIONS_BYTES = 2 * 1024 * 1024    # provider sessions
+# Display columns (title, project title, workspace root) are clipped to 400
+# chars before they reach QML, so cap them at a human size at the SQL layer too
+# rather than dragging a 4 MiB title through Python for every thread.
+T3_MAX_TEXT_CHARS = 2048
+# The panel discards the whole snapshot on an 18 s stall, and a hostile DB can
+# make a single SELECT arbitrarily expensive (a recursive view shadowing a
+# projection table burns CPU without touching our byte caps). SQLite calls the
+# progress handler every N VM steps; returning non-zero ABORTS the statement.
+# Budget the collector's own work, not the friend's, so a slow disk or a busy
+# WAL still gets its full allowance but a runaway query dies inside the tick.
+T3_QUERY_STEP_BUDGET = 20000   # VM instructions between deadline checks
+T3_QUERY_SECONDS = 4.0         # wall clock allowed for the whole read
 
 
 class ConfinedFileError(Exception):
@@ -4924,7 +4941,7 @@ def normalize_t3_provider(provider: Any, driver: Any = None) -> Tuple[str, str]:
             return "cursor", "Cursor"
         if raw in ("gemini", "gemini-cli"):
             return "gemini", "Gemini"
-        sanitized = re.sub(r"[^a-z0-9_-]", "", raw)
+        sanitized = re.sub(r"[^a-z0-9_-]", "", raw)[:32]
         if sanitized:
             return sanitized, sanitized.capitalize()
     return "agent", "Agent"
@@ -5127,6 +5144,13 @@ def _open_validated_t3_file(
         except OSError:
             pass
         return None
+    except BaseException:
+        # Never leak the descriptor on an unexpected error either.
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 def open_t3_db_fd(
@@ -5147,47 +5171,39 @@ def open_t3_db_fd(
     return _open_validated_t3_file(candidate, os.path.realpath(root), own, trusted_uids)
 
 
-def t3_readable_db(real_db: str, root: str) -> Optional[str]:
-    """Return a SQLite URI that can only see VALIDATED files, or None to refuse.
+def t3_sidecars_trusted(real_db: str, root: str) -> bool:
+    """True when every EXISTING -wal/-shm sibling of the DB passes validation.
 
-    SQLite resolves a database name to its real path and derives the `-wal` and
-    `-shm` sidecars from that path, so validating only the main file is not
-    enough: a world-writable `statev2.sqlite-wal` dropped beside an honest DB was
-    consulted and its rows replaced the validated content with no race at all.
+    SQLite derives those sidecars from the database's resolved path, so they are
+    part of what a read will consult. A missing sidecar is normal (no WAL, or
+    already checkpointed); one that exists but is untrusted (outside the root,
+    foreign-owned, or group/other-writable) refuses the whole read.
 
-    Opening `immutable=1` would stop that, but T3 keeps a writer open and the
-    newest rows can live in the WAL, so an immutable read silently shows a stale
-    (in the worst case empty) picture of an actively working app. Instead every
-    file SQLite may consult is validated the same way the main file is, and the
-    text-format value is downgraded to an ordinary immutable URI — which makes
-    SQLite tolerate a missing -wal while still reading the validated sibling
-    when one exists.
+    THREAT MODEL, stated honestly: this is defence-in-depth, not a boundary. Any
+    process running as this user can rewrite T3's own database in its 0700 dir —
+    a same-uid attacker who can plant a 0600 -wal can equally replace the main
+    file with a 0600 DB, and neither is detectable or preventable from here
+    (both are accepted: verified). What these checks DO stop is a read being
+    redirected from a directory the attacker does not own: a world-writable
+    sidecar, a symlink or hardlink out of the root, or a foreign-owned file. The
+    collector's job is to read T3's data, not to authenticate it against its own
+    user.
     """
     root_real = os.path.realpath(root)
     own = os.getuid()
     trusted_uids: Sequence[int] = (own, 0)
-
-    fds: List[int] = []
-    try:
-        for suffix in ("", "-wal", "-shm"):
-            path = real_db + suffix
-            fd = _open_validated_t3_file(path, root_real, own, trusted_uids)
-            if fd is None:
-                if suffix == "":
-                    return None
-                # A sidecar that exists but fails validation is an attack, not
-                # an absence: refuse the whole read rather than fall back.
-                if os.path.lexists(path):
-                    return None
-                continue
-            fds.append(fd)
-    finally:
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    return f"file:{quote(real_db, safe='/')}?mode=ro"
+    for suffix in ("-wal", "-shm", "-journal"):
+        path = real_db + suffix
+        fd = _open_validated_t3_file(path, root_real, own, trusted_uids)
+        if fd is None:
+            if os.path.lexists(path):
+                return False
+            continue
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return True
 
 
 def read_t3_agents(
@@ -5240,10 +5256,13 @@ def read_t3_agents(
         now_ts = time.time() if now is None else float(now)
         cutoff_iso = datetime.fromtimestamp(now_ts - T3_RECENT_COMPLETED_SEC, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
+        # The URI is the descriptor, never the name, so the main file cannot be
+        # swapped between validation and read; the sidecars SQLite will resolve
+        # from that descriptor's realpath are validated first.
         real_db = os.path.realpath(f"/proc/self/fd/{db_fd}")
-        db_uri = t3_readable_db(real_db, root)
-        if db_uri is None:
+        if not t3_sidecars_trusted(real_db, root):
             return False, []
+        db_uri = f"file:/proc/self/fd/{db_fd}?mode=ro"
         conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
@@ -5252,6 +5271,15 @@ def read_t3_agents(
         # Data-only hardening: a crafted DB owns its schema, so refuse to let
         # an attacker-defined view or trigger participate in our queries.
         cur.execute("PRAGMA trusted_schema = OFF;")
+        # Hard deadline. Byte caps bound what we ALLOCATE; this bounds what SQLite
+        # is allowed to COMPUTE, so a recursive view or a pathological join aborts
+        # instead of running past the panel's stall timer and blanking every card.
+        deadline = time.monotonic() + T3_QUERY_SECONDS
+
+        def _abort_on_deadline() -> int:
+            return 1 if time.monotonic() > deadline else 0
+
+        conn.set_progress_handler(_abort_on_deadline, T3_QUERY_STEP_BUDGET)
 
         has_v2 = cur.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_v2_projection_threads' LIMIT 1;"
@@ -5274,6 +5302,10 @@ def read_t3_agents(
         # Rows are charged against one shared budget as they are read, so a DB
         # full of maximal rows degrades to "fewer items described this tick",
         # never to hundreds of megabytes allocated.
+        # Per-category budgets: a single shared counter let one busy category
+        # (e.g. 40 running threads' turn items) consume the whole allowance and
+        # silently drop another category's remainder — which could hide an
+        # awaiting-input card. Each category gets its own slice instead.
         bytes_read = 0
         pending_reqs: Dict[str, Dict[str, Any]] = {}
         try:
@@ -5284,8 +5316,8 @@ def read_t3_agents(
                  "ORDER BY created_at DESC LIMIT 64;") % T3_MAX_ROW_BYTES,
             ):
                 row_bytes = len(r["payload_json"] or "")
-                if bytes_read + row_bytes > T3_MAX_TOTAL_BYTES:
-                    break
+                if bytes_read + row_bytes > T3_MAX_REQS_BYTES:
+                    continue
                 bytes_read += row_bytes
                 tid = r["thread_id"]
                 if tid and tid not in pending_reqs:
@@ -5302,6 +5334,7 @@ def read_t3_agents(
             if ts is not None:
                 pending_req_ts[tid] = ts
 
+        bytes_read = 0
         active_items_by_tid: Dict[str, List[Dict[str, Any]]] = {}
         try:
             for r in cur.execute(
@@ -5311,8 +5344,8 @@ def read_t3_agents(
                  "ORDER BY thread_id, ordinal DESC LIMIT 128;") % T3_MAX_ROW_BYTES,
             ):
                 row_bytes = len(r["payload_json"] or "")
-                if bytes_read + row_bytes > T3_MAX_TOTAL_BYTES:
-                    break
+                if bytes_read + row_bytes > T3_MAX_ITEMS_BYTES:
+                    continue
                 bytes_read += row_bytes
                 tid = r["thread_id"]
                 if tid:
@@ -5320,6 +5353,7 @@ def read_t3_agents(
         except Exception:
             pass
 
+        bytes_read = 0
         live_ps_by_tid: Dict[str, Dict[str, Any]] = {}
         try:
             for r in cur.execute(
@@ -5329,8 +5363,8 @@ def read_t3_agents(
                  "WHERE status != 'stopped' ORDER BY updated_at DESC LIMIT 64;") % T3_MAX_ROW_BYTES,
             ):
                 row_bytes = len(r["payload_json"] or "")
-                if bytes_read + row_bytes > T3_MAX_TOTAL_BYTES:
-                    break
+                if bytes_read + row_bytes > T3_MAX_SESSIONS_BYTES:
+                    continue
                 bytes_read += row_bytes
                 tid = r["thread_id"]
                 if tid and tid not in live_ps_by_tid:
@@ -5385,10 +5419,13 @@ def read_t3_agents(
         for tid in candidate_tids:
             try:
                 t_row = cur.execute(
-                    "SELECT t.thread_id, t.project_id, t.title, t.default_provider, t.updated_at, "
+                    "SELECT t.thread_id, t.project_id, "
+                    "       substr(t.title, 1, %d) AS title, " % T3_MAX_TEXT_CHARS +
+                    "       t.default_provider, t.updated_at, "
                     "       t.archived_at, t.deleted_at, "
                     "       substr(t.payload_json, 1, %d) AS payload_json, " % T3_MAX_ROW_BYTES +
-                    "       p.title AS project_title, p.workspace_root AS project_root "
+                    "       substr(p.title, 1, %d) AS project_title, " % T3_MAX_TEXT_CHARS +
+                    "       substr(p.workspace_root, 1, %d) AS project_root " % T3_MAX_TEXT_CHARS +
                     "FROM orchestration_v2_projection_threads t "
                     "LEFT JOIN projection_projects p ON p.project_id = t.project_id "
                     "WHERE t.thread_id = ? LIMIT 1;",

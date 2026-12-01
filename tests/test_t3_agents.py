@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from unittest import mock
@@ -916,6 +917,41 @@ class TestT3StateReader(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual([c["pane_id"] for c in cards], ["t3:t-odd"])
 
+    def test_pathological_view_is_aborted_by_the_deadline(self):
+        """Byte caps bound allocation; the progress handler bounds COMPUTATION.
+
+        A crafted DB can shadow a projection table with a recursive view that
+        costs none of our byte budget but burns CPU past the panel's 18 s stall
+        timer, blanking every card. Returning non-zero from the progress handler
+        aborts the statement inside the tick instead.
+        """
+        conn = _create_t3_db(self.db_path)
+        conn.commit()
+        conn.execute("DROP TABLE projection_projects;")
+        conn.execute(
+            "CREATE VIEW projection_projects AS "
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 100000000) "
+            "SELECT 'p1' AS project_id, 'proj-' || max(x) AS title, '/r' AS workspace_root FROM n;"
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-slow", "p1", "Slow", "claude", _iso(self.now - 10), _iso(self.now - 1), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-slow", "t-slow", 1, "claude", "running", _iso(self.now - 10), None, "{}"),
+        )
+        conn.commit()
+        conn.close()
+
+        started = time.monotonic()
+        ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, ac.T3_QUERY_SECONDS + 6,
+                        "the deadline did not abort a pathological query")
+
     def test_repeated_reads_do_not_leak_descriptors(self):
         """open_t3_db_fd hands back an fd; every path must close it."""
         conn = _create_t3_db(self.db_path)
@@ -936,6 +972,121 @@ class TestT3StateReader(unittest.TestCase):
         for _ in range(25):
             ac.read_t3_agents(db_path=fifo, now=self.now, trust_root=self.base)
         self.assertLessEqual(open_fds() - before, 2, "descriptors leaked across refusals")
+
+    def test_sidecar_validation_is_defence_in_depth(self):
+        """A same-uid 0600 sidecar is indistinguishable from T3's own WAL.
+
+        Stated explicitly so nobody mistakes this guard for a boundary: an
+        attacker running as this user can equally replace the main DB with a
+        0600 file, which is also accepted. What the guard does stop is a read
+        redirected from a directory the attacker does not own — world-writable,
+        symlinked out of the root, or foreign-owned. This test pins the honest
+        limit so a future reader is not misled by the docstring.
+        """
+        conn = _create_t3_db(self.db_path)
+        conn.commit()
+        conn.close()
+        shutil.copy(self.db_path, os.path.join(self.base, "copy.sqlite"))
+        os.chmod(self.db_path, 0o600)
+        # Same-uid, owner-only: accepted, because T3's own WAL looks identical.
+        self.assertTrue(ac.t3_sidecars_trusted(self.db_path, self.base))
+
+        # World-writable: refused.
+        wal = self.db_path + "-wal"
+        with open(wal, "wb") as fh:
+            fh.write(b"x")
+        os.chmod(wal, 0o666)
+        self.assertFalse(ac.t3_sidecars_trusted(self.db_path, self.base))
+        os.unlink(wal)
+
+        # Symlinked out of the root: refused.
+        outside_dir = tempfile.mkdtemp(prefix="t3-sc-out-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, outside_dir, True)
+        os.chmod(outside_dir, 0o700)
+        outside_wal = os.path.join(outside_dir, "x-wal")
+        with open(outside_wal, "wb") as fh:
+            fh.write(b"x")
+        os.chmod(outside_wal, 0o600)
+        os.symlink(outside_wal, wal)
+        self.assertFalse(ac.t3_sidecars_trusted(self.db_path, self.base))
+
+    def test_a_busy_category_cannot_starve_the_waiting_card(self):
+        """Per-category budgets, not one shared pool.
+
+        With a shared counter, 40 busy threads' turn items consumed the whole
+        allowance and the row carrying the awaiting-input card was dropped, so
+        the PROMPT alert silently disappeared. Each category now has its own
+        slice, and an oversized row is skipped rather than ending the loop.
+        """
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        # 40 busy threads, each with a large running item, plus one waiting
+        # thread whose waiting item is created LAST (so a shared budget that
+        # breaks early would never reach it).
+        for i in range(40):
+            tid = f"t-busy-{i}"
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (tid, "p1", f"Busy {i}", "claude", _iso(self.now - 100), _iso(self.now - 2), "{}"),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (f"r-{i}", tid, 1, "claude", "running", _iso(self.now - 90), None, "{}"),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (f"ti-{i}", tid, f"r-{i}", 1, "command_execution", "running", _iso(self.now - 2),
+                 json.dumps({"title": "Ran command", "input": "x" * 600_000})),
+            )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-needs-input", "p1", "Needs input", "claude", _iso(self.now - 50), _iso(self.now - 1), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-needs", "t-needs-input", 1, "claude", "running", _iso(self.now - 40), None, "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ti-needs", "t-needs-input", "r-needs", 1, "user_input_request", "waiting", _iso(self.now - 1),
+             json.dumps({"questions": [{"header": "Deploy", "question": "Proceed to production?"}]})),
+        )
+        conn.commit()
+        conn.close()
+
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertTrue(ok)
+        by_id = {c["pane_id"]: c for c in cards}
+        self.assertIn("t3:t-needs-input", by_id, "the awaiting-input card was starved out")
+        self.assertEqual(by_id["t3:t-needs-input"]["status"], "waiting")
+        self.assertTrue(by_id["t3:t-needs-input"]["has_question"])
+
+    def test_the_connection_uri_is_the_validated_descriptor(self):
+        """The URI must be the fd, not a name.
+
+        This is a structural assertion on purpose. With sidecar validation in
+        front of it, a path URI is ALSO refused in the swap scenarios we can
+        build, so no behavioural test can isolate the pin — claiming one would
+        be a test that passes for the wrong reason. The invariant is still worth
+        pinning: the descriptor is what was validated, so the read must address
+        it, and a future edit that reintroduces the path form is a regression
+        even if another guard happens to cover it.
+        """
+        import inspect
+        source = inspect.getsource(ac.read_t3_agents)
+        self.assertIn("/proc/self/fd/{db_fd}", source,
+                      "read_t3_agents must connect to the validated descriptor")
+        self.assertNotIn("file:{real_db}", source,
+                         "a path URI can be swapped between validation and connect")
 
     def test_open_t3_db_fd_rejects_each_descriptor_guard(self):
         """Each descriptor-level guard refuses on its own, not just in aggregate."""

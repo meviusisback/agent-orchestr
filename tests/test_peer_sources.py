@@ -1292,16 +1292,48 @@ class PeerFooterDiagnostics(unittest.TestCase):
 
     @staticmethod
     def footer_hint(rows, agents, kill_error=""):
-        """Mirror of Panel.qml footerHint()."""
+        """Mirror of Panel.qml footerHint().
+
+        Kept faithful to the QML: if this drifts, the test asserts a string the
+        panel no longer produces and passes while proving nothing. The JS is the
+        source of truth; keep the branch order and messages identical.
+        """
         if kill_error:
             return "Terminate failed: " + kill_error
         problems = PeerFooterDiagnostics.peer_problems(rows)
         if problems > 0:
             return ("1 peer unreachable · check its key or host" if problems == 1
                     else f"{problems} peers unreachable · check their keys")
+        agents = agents or []
         if agents:
-            if all(a.get("can_focus") is False for a in agents):
-                return "Remote sessions are read-only"
+            focusable = False
+            controllable = False
+            blocked_t3 = False
+            blocked_remote = False
+            for a in agents:
+                a = a or {}
+                if a.get("can_focus") is not False:
+                    focusable = True
+                if a.get("can_control") is not False:
+                    controllable = True
+                if a.get("can_control") is False:
+                    origin = str(a.get("origin") or "").lower()
+                    if origin == "t3":
+                        blocked_t3 = True
+                    elif origin in ("hermes_peer", "herdr_remote"):
+                        blocked_remote = True
+            if not focusable and not controllable:
+                if blocked_t3:
+                    return "T3 Code threads are managed in T3 Code"
+                if blocked_remote:
+                    return "Remote sessions are read-only"
+                return "Cards are read-only"
+            if not focusable:
+                return "Click to view · ✕ to terminate"
+            if not controllable:
+                return "Click card to focus"
+            if blocked_t3 or blocked_remote:
+                return "Click card to focus · ✕ where available"
         return "Click card to focus · ✕ to terminate"
 
     def test_a_skipped_peer_is_not_reported_unreachable(self):
@@ -1311,7 +1343,14 @@ class PeerFooterDiagnostics(unittest.TestCase):
         rows += [{"name": "p4", "reachable": False, "state": "skipped",
                   "error": "skipped: over the 4-peer per-tick budget"} for _ in range(2)]
         self.assertEqual(self.peer_problems(rows), 0)
-        self.assertEqual(self.footer_hint(rows, [{"can_focus": False}]),
+        # A remote-peer card with no kill control: focusable (fact omitted, so
+        # not False) but not controllable, which the QML renders as "Click card
+        # to focus" — not "read-only", which now only applies when nothing at all
+        # can be clicked or killed.
+        self.assertEqual(self.footer_hint(rows, [{"origin": "hermes_peer", "can_control": False}]),
+                         "Click card to focus")
+        self.assertEqual(self.footer_hint(rows, [{"origin": "hermes_peer", "can_focus": False,
+                                                  "can_control": False}]),
                          "Remote sessions are read-only")
 
     def test_an_older_payload_without_state_is_still_handled(self):
