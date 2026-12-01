@@ -1101,6 +1101,42 @@ class TestT3StateReader(unittest.TestCase):
         self.assertLess(elapsed, 2.0,
                         "detail fetch scaled with table size; it must scale with cards")
 
+    def test_t3_is_skipped_when_the_tick_budget_is_spent(self):
+        """T3 reads late in the tick, so it must respect what is left.
+
+        A tick that already spent its budget must not add a fresh 4 s and push
+        the panel past its stall timer, which discards the WHOLE snapshot. It
+        reports unreadable so the caller falls back to raw process cards.
+        """
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-late", "p1", "Late", "claude", _iso(self.now - 10), _iso(self.now - 1), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-late", "t-late", 1, "claude", "running", _iso(self.now - 10), None, "{}"),
+        )
+        conn.commit()
+        conn.close()
+
+        self.addCleanup(setattr, ac, "_TICK_DEADLINE", ac._TICK_DEADLINE)
+        ac._TICK_DEADLINE = time.monotonic() - 1
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+
+        ac._TICK_DEADLINE = None
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertTrue(ok, "a normal tick must still get the full budget")
+        self.assertEqual([c["pane_id"] for c in cards], ["t3:t-late"])
+
     def test_repeated_reads_do_not_leak_descriptors(self):
         """open_t3_db_fd hands back an fd; every path must close it."""
         conn = _create_t3_db(self.db_path)
