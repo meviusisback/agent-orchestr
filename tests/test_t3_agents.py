@@ -382,6 +382,148 @@ class TestT3StateReader(unittest.TestCase):
         self.assertNotIn("secretvalue1234567890", cards[0]["title"])
         self.assertNotIn("ghp_1234567890", cards[0]["detail"])
 
+    def test_detail_path_is_redacted_independently_of_extract_first_line(self):
+        """A file-change detail is built from a raw payload field, not extract_first_line().
+
+        That path is not redacted upstream, so this asserts the collector's own
+        redact_secrets() on the way to the UI.
+        """
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-sec2", "p1", "Debug token", "claude", _iso(self.now - 10), _iso(self.now - 1), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-sec2", "t-sec2", 1, "claude", "running", _iso(self.now - 10), None, "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ti-sec2", "t-sec2", "r-sec2", 1, "file_change", "running", _iso(self.now - 1),
+             json.dumps({"fileName": "sk-ant-api03-abcdefghijklmnopqrstuvwxyz.env"})),
+        )
+        conn.commit()
+        conn.close()
+
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertTrue(ok)
+        self.assertEqual(len(cards), 1)
+        self.assertIn("Editing", cards[0]["detail"])
+        self.assertNotIn("abcdefghijklmnopqrstuvwxyz", cards[0]["detail"])
+
+    def test_env_root_outside_home_is_ignored(self):
+        """$T3CODE_HOME must not widen to a sibling that merely shares a prefix.
+
+        The sibling's DB is the ONLY one that exists, so if the guard is deleted
+        the lookahead finds it and the test fails.
+        """
+        sibling = self.base + "-evil"
+        os.makedirs(os.path.join(sibling, "userdata"), mode=0o700, exist_ok=True)
+        self.addCleanup(shutil.rmtree, sibling, True)
+        os.chmod(sibling, 0o700)
+        conn = _create_t3_db(os.path.join(sibling, "userdata", "statev2.sqlite"))
+        conn.close()
+
+        with mock.patch.dict(os.environ, {"T3CODE_HOME": sibling}, clear=False):
+            self.assertIsNone(ac.t3_state_db_path(home=self.base))
+
+    def test_env_root_equal_to_home_is_ignored(self):
+        """`real_decl != base` keeps $T3CODE_HOME from naming $HOME itself."""
+        userdata = os.path.join(self.base, "userdata")
+        os.makedirs(userdata, mode=0o700)
+        conn = _create_t3_db(os.path.join(userdata, "statev2.sqlite"))
+        conn.close()
+
+        with mock.patch.dict(os.environ, {"T3CODE_HOME": self.base}, clear=False):
+            # $HOME/userdata is not the declared layout; only the .t3 default is.
+            self.assertIsNone(ac.t3_state_db_path(home=self.base))
+
+    def test_env_root_inside_home_is_accepted(self):
+        """The same env override, placed inside the home, is honoured."""
+        userdata = os.path.join(self.base, "t3state", "userdata")
+        os.makedirs(userdata, mode=0o700)
+        conn = _create_t3_db(os.path.join(userdata, "statev2.sqlite"))
+        conn.close()
+
+        with mock.patch.dict(os.environ, {"T3CODE_HOME": os.path.join(self.base, "t3state")}, clear=False):
+            found = ac.t3_state_db_path(home=self.base)
+        self.assertEqual(found, os.path.realpath(os.path.join(userdata, "statev2.sqlite")))
+
+    def test_db_must_be_owned_by_this_user(self):
+        """A file owned by a foreign uid is refused even inside a trusted root.
+
+        The ancestor trust list is pinned to OUR uid here so the chain walk
+        passes and only the leaf-ownership guard can reject the file.
+        """
+        conn = _create_t3_db(self.db_path)
+        conn.close()
+        self.assertIsNone(
+            ac._validate_t3_db_file(
+                self.db_path, self.base, uid=os.getuid() + 1,
+                ancestor_uids=(os.getuid(), 0),
+            )
+        )
+
+    def test_group_writable_db_is_refused(self):
+        """A group/other-writable DB can be swapped by a third party; refuse it."""
+        conn = _create_t3_db(self.db_path)
+        conn.close()
+        os.chmod(self.db_path, 0o666)
+        self.assertIsNone(ac._validate_t3_db_file(self.db_path, self.base))
+
+    def test_path_outside_trust_root_is_refused(self):
+        """realpath must land inside the trust root, even when the leaf is fine."""
+        other = os.path.join(self.base, "other")
+        os.makedirs(other, mode=0o700)
+        outside = os.path.join(other, "statev2.sqlite")
+        conn = _create_t3_db(outside)
+        conn.close()
+        os.chmod(other, 0o700)
+        self.assertIsNone(ac._validate_t3_db_file(outside, os.path.join(self.base, "nowhere")))
+
+    def test_writable_ancestor_directory_is_refused(self):
+        """A group-writable ancestor could redirect the validated path; refuse it."""
+        nested = os.path.join(self.base, "nested")
+        os.makedirs(nested, mode=0o777)
+        os.chmod(nested, 0o777)
+        target = os.path.join(nested, "statev2.sqlite")
+        conn = _create_t3_db(target)
+        conn.close()
+        os.chmod(target, 0o600)
+        self.assertIsNone(ac._validate_t3_db_file(target, self.base))
+
+    def test_lineage_subagent_thread_is_excluded(self):
+        """A subagent thread is filtered by lineage even when its id has no prefix."""
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-child-1", "p1", "Child review", "claude", _iso(self.now - 10), _iso(self.now - 1),
+             json.dumps({"lineage": {"parentThreadId": "t-parent", "relationshipToParent": "subagent"}})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-child", "t-child-1", 1, "claude", "running", _iso(self.now - 10), None, "{}"),
+        )
+        conn.commit()
+        conn.close()
+
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], [])
+
     def test_symlink_and_fifo_db_are_refused(self):
         real = os.path.join(self.base, "real.sqlite")
         conn = _create_t3_db(real)
@@ -476,6 +618,7 @@ class TestT3ProcessAndControl(unittest.TestCase):
              mock.patch.object(ac.os, "kill") as kill_mock:
             res = ac.kill_target("t3:37ed561f")
         self.assertFalse(res["ok"])
+        self.assertIn("managed inside T3 Code", res["error"])
         close_mock.assert_not_called()
         kill_mock.assert_not_called()
 
