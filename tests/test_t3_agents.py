@@ -766,6 +766,61 @@ class TestT3StateReader(unittest.TestCase):
         self.assertEqual(cards[0]["status"], "completed")
         self.assertEqual(cards[0]["detail"], "finished all work")
 
+    def test_wal_reads_see_uncheckpointed_rows_through_the_descriptor(self):
+        """The fd URI must not read a stale snapshot.
+
+        T3 runs its DB in WAL mode and keeps the writer open, so recent rows live
+        only in the -wal file. Reading via /proc/self/fd/<fd> must see them; a
+        stale read here would be a regression worse than the fancier bugs.
+        """
+        conn = _create_t3_db(self.db_path)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.commit()
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "wal-app", "/home/alberto/repo/wal-app"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-wal", "p1", "WAL VISIBLE", "claude", _iso(self.now - 10), _iso(self.now - 1), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-wal", "t-wal", 1, "claude", "running", _iso(self.now - 10), None, "{}"),
+        )
+        conn.commit()
+        self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        try:
+            # Writer still open: the rows are in the WAL, not the main file yet.
+            ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+            self.assertTrue(ok)
+            self.assertEqual([c["title"] for c in cards], ["WAL VISIBLE"])
+        finally:
+            conn.close()
+
+    def test_repeated_reads_do_not_leak_descriptors(self):
+        """open_t3_db_fd hands back an fd; every path must close it."""
+        conn = _create_t3_db(self.db_path)
+        conn.close()
+        os.chmod(self.db_path, 0o600)
+
+        def open_fds() -> int:
+            return len(os.listdir("/proc/self/fd"))
+
+        before = open_fds()
+        for _ in range(25):
+            ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertLessEqual(open_fds() - before, 2, "descriptors leaked across reads")
+
+        fifo = os.path.join(self.base, "refused.sqlite")
+        os.mkfifo(fifo)
+        before = open_fds()
+        for _ in range(25):
+            ac.read_t3_agents(db_path=fifo, now=self.now, trust_root=self.base)
+        self.assertLessEqual(open_fds() - before, 2, "descriptors leaked across refusals")
+
     def test_open_t3_db_fd_rejects_each_descriptor_guard(self):
         """Each descriptor-level guard refuses on its own, not just in aggregate."""
         good = os.path.join(self.base, "statev2.sqlite")
