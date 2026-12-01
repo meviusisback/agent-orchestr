@@ -1005,6 +1005,47 @@ class TestT3StateReader(unittest.TestCase):
         self.assertFalse(ok, "a truncated card set must be refused, not reported ok")
         self.assertEqual(cards, [])
 
+    def test_detail_is_scoped_to_the_current_run(self):
+        """A thread's card must not show a previous run's message as if it were new."""
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-runs", "p1", "Two runs", "claude", _iso(self.now - 5000), _iso(self.now - 60), "{}"),
+        )
+        # Run 1 finished long ago and left a message.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-one", "t-runs", 1, "claude", "completed", _iso(self.now - 5000), _iso(self.now - 4900), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("a-one", "t-runs", "r-one", 1, "assistant_message", "completed",
+             _iso(self.now - 4900), json.dumps({"text": "OLD RUN MESSAGE"})),
+        )
+        # Run 2 just completed but produced no assistant message.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-two", "t-runs", 2, "claude", "completed", _iso(self.now - 90), _iso(self.now - 60), "{}"),
+        )
+        conn.commit()
+        conn.close()
+
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertTrue(ok)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["status"], "completed")
+        self.assertNotEqual(cards[0]["detail"], "OLD RUN MESSAGE",
+                            "a previous run's message was shown as the current detail")
+        self.assertEqual(cards[0]["detail"], "Task completed")
+
     def test_detail_fetch_does_not_scale_with_table_size(self):
         """The per-card detail must be fetched for the whole set, not per thread.
 

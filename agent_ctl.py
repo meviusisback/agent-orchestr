@@ -5059,7 +5059,7 @@ def _t3_error_fallback(ps_payload: Dict[str, Any]) -> str:
 
 
 def _t3_latest_turn_texts(
-    cur: sqlite3.Cursor, thread_ids: Sequence[str],
+    cur: sqlite3.Cursor, threads: Sequence[Tuple[str, Optional[str]]],
 ) -> Dict[str, Dict[str, str]]:
     """Fetch the latest assistant/error text for MANY threads in ONE query.
 
@@ -5068,22 +5068,37 @@ def _t3_latest_turn_texts(
     every card to the fallback. A window function ranks rows once for the whole
     candidate set — measured 36 ms where 32 per-thread queries took 1000 ms on
     the same table — so cost tracks the threads we render, not the row count.
+
+    Each entry is (thread_id, run_id). The run id scopes the pick to the thread's
+    CURRENT run: without it, a thread whose newest run produced no message would
+    show the previous run's text as if it were current. A NULL run id falls back
+    to "newest row of that type for the thread".
     """
-    wanted = [t for t in thread_ids if t]
+    wanted = [(t, r) for (t, r) in threads if t]
     if not wanted:
         return {}
-    placeholders = ",".join("?" for _ in wanted)
+    # One OR-term per thread: either "this thread AND its run", or just the
+    # thread when the run is unknown.
+    clauses: List[str] = []
+    params: List[Any] = []
+    for tid, run_id in wanted:
+        if run_id:
+            clauses.append("(thread_id = ? AND run_id = ?)")
+            params.extend([tid, run_id])
+        else:
+            clauses.append("(thread_id = ?)")
+            params.append(tid)
+    query = (
+        "SELECT thread_id, type, substr(payload_json, 1, %d) AS payload_json FROM ("
+        "  SELECT thread_id, type, payload_json, ordinal,"
+        "         ROW_NUMBER() OVER (PARTITION BY thread_id, type ORDER BY ordinal DESC) AS rn"
+        "  FROM orchestration_v2_projection_turn_items"
+        "  WHERE type IN ('assistant_message', 'error') AND (%s)"
+        ") WHERE rn = 1;"
+    ) % (T3_MAX_ROW_BYTES, " OR ".join(clauses))
     out: Dict[str, Dict[str, str]] = {}
     try:
-        rows = cur.execute(
-            ("SELECT thread_id, type, substr(payload_json, 1, %d) AS payload_json FROM ("
-             "  SELECT thread_id, type, payload_json,"
-             "         ROW_NUMBER() OVER (PARTITION BY thread_id, type ORDER BY ordinal DESC) AS rn"
-             "  FROM orchestration_v2_projection_turn_items"
-             "  WHERE type IN ('assistant_message', 'error') AND thread_id IN (%s)"
-             ") WHERE rn = 1;") % (T3_MAX_ROW_BYTES, placeholders),
-            tuple(wanted),
-        ).fetchall()
+        rows = cur.execute(query, tuple(params)).fetchall()
     except Exception:
         return {}
     for row in rows:
@@ -5435,8 +5450,29 @@ def read_t3_agents(
             can_focus = False
 
         # One grouped fetch for every candidate's latest message/error text,
-        # instead of one unindexed scan per card inside the loop.
-        detail_texts = _t3_latest_turn_texts(cur, candidate_tids)
+        # instead of one unindexed scan per card inside the loop. The latest
+        # run id per thread is fetched in bulk first so each thread's detail is
+        # scoped to ITS current run, not a stale message from an earlier one.
+        try:
+            _ph = ",".join("?" for _ in candidate_tids)
+            latest_run_by_tid: Dict[str, str] = {
+                r["thread_id"]: r["run_id"]
+                for r in cur.execute(
+                    "SELECT thread_id, run_id FROM ("
+                    "  SELECT thread_id, run_id,"
+                    "         ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ordinal DESC) AS rn"
+                    "  FROM orchestration_v2_projection_runs"
+                    "  WHERE thread_id IN (%s)"
+                    ") WHERE rn = 1;" % _ph,
+                    tuple(candidate_tids),
+                )
+                if r["thread_id"] and r["run_id"]
+            }
+        except Exception:
+            latest_run_by_tid = {}
+        detail_texts = _t3_latest_turn_texts(
+            cur, [(tid, latest_run_by_tid.get(tid)) for tid in candidate_tids]
+        )
 
         cards: List[Dict[str, Any]] = []
         thread_errors = 0
