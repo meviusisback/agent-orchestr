@@ -1137,6 +1137,57 @@ class TestT3StateReader(unittest.TestCase):
         self.assertTrue(ok, "a normal tick must still get the full budget")
         self.assertEqual([c["pane_id"] for c in cards], ["t3:t-late"])
 
+    def test_degraded_lookup_without_a_run_id_picks_the_newest_run(self):
+        """T3 resets `ordinal` per run, so ordering by ordinal alone picks the OLDEST.
+
+        The bulk run-id lookup can fail (schema drift); the fallback then has no
+        run id and must not surface run 1's message as if it were current.
+        """
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t-deg", "p1", "Degraded", "claude", _iso(self.now - 5000), _iso(self.now - 60), "{}"),
+        )
+        # Both runs use ordinal 1, the shape T3 actually produces.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-old", "t-deg", 1, "claude", "completed", _iso(self.now - 5000), _iso(self.now - 4900), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("a-old", "t-deg", "r-old", 1, "assistant_message", "completed",
+             _iso(self.now - 4900), json.dumps({"text": "RUN ONE TEXT"})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("r-new", "t-deg", 1, "claude", "completed", _iso(self.now - 90), _iso(self.now - 60), "{}"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("a-new", "t-deg", "r-new", 1, "assistant_message", "completed",
+             _iso(self.now - 60), json.dumps({"text": "RUN TWO TEXT"})),
+        )
+        conn.commit()
+        cur = conn.cursor()
+        cur.row_factory = sqlite3.Row
+        try:
+            got = ac._t3_latest_turn_texts(cur, [("t-deg", None)])
+            self.assertEqual(got["t-deg"]["assistant"], "RUN TWO TEXT",
+                             "the degraded lookup surfaced an older run's text")
+            scoped = ac._t3_latest_turn_texts(cur, [("t-deg", "r-old")])
+            self.assertEqual(scoped["t-deg"]["assistant"], "RUN ONE TEXT")
+        finally:
+            conn.close()
+
     def test_repeated_reads_do_not_leak_descriptors(self):
         """open_t3_db_fd hands back an fd; every path must close it."""
         conn = _create_t3_db(self.db_path)

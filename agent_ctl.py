@@ -5065,14 +5065,15 @@ def _t3_latest_turn_texts(
 
     Asking per thread meant one unindexed scan + temp sort per card, so cost was
     (cards x table size): a 483 MiB honest install blew the 4 s budget and lost
-    every card to the fallback. A window function ranks rows once for the whole
-    candidate set — measured 36 ms where 32 per-thread queries took 1000 ms on
-    the same table — so cost tracks the threads we render, not the row count.
+    every card to the fallback. One window function ranks rows for the whole
+    candidate set, so a 483 MiB install now reads in 0.63 s instead of aborting
+    (measured 36 ms where 32 per-thread queries took 1000 ms on one table). The
+    query still SCANs the item table once — cost is O(rows) with the 32x
+    constant removed, not O(cards) — which is why the deadline still matters.
 
     Each entry is (thread_id, run_id). The run id scopes the pick to the thread's
     CURRENT run: without it, a thread whose newest run produced no message would
-    show the previous run's text as if it were current. A NULL run id falls back
-    to "newest row of that type for the thread".
+    show the previous run's text as if it were current.
     """
     wanted = [(t, r) for (t, r) in threads if t]
     if not wanted:
@@ -5081,6 +5082,7 @@ def _t3_latest_turn_texts(
     # thread when the run is unknown.
     clauses: List[str] = []
     params: List[Any] = []
+    unknown_run = False
     for tid, run_id in wanted:
         if run_id:
             clauses.append("(thread_id = ? AND run_id = ?)")
@@ -5088,14 +5090,20 @@ def _t3_latest_turn_texts(
         else:
             clauses.append("(thread_id = ?)")
             params.append(tid)
+            unknown_run = True
+    # T3 resets `ordinal` per run, so ordering by ordinal alone across runs picks
+    # an arbitrary (in practice the OLDEST) run. When any thread has no run id,
+    # break ties by the newest row timestamp so a degraded lookup cannot surface
+    # a stale message as if it were current.
+    order = "ordinal DESC" + (", updated_at DESC" if unknown_run else "")
     query = (
         "SELECT thread_id, type, substr(payload_json, 1, %d) AS payload_json FROM ("
-        "  SELECT thread_id, type, payload_json, ordinal,"
-        "         ROW_NUMBER() OVER (PARTITION BY thread_id, type ORDER BY ordinal DESC) AS rn"
+        "  SELECT thread_id, type, payload_json, ordinal, updated_at,"
+        "         ROW_NUMBER() OVER (PARTITION BY thread_id, type ORDER BY %s) AS rn"
         "  FROM orchestration_v2_projection_turn_items"
         "  WHERE type IN ('assistant_message', 'error') AND (%s)"
         ") WHERE rn = 1;"
-    ) % (T3_MAX_ROW_BYTES, " OR ".join(clauses))
+    ) % (T3_MAX_ROW_BYTES, order, " OR ".join(clauses))
     out: Dict[str, Dict[str, str]] = {}
     try:
         rows = cur.execute(query, tuple(params)).fetchall()
