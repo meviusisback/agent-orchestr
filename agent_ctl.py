@@ -69,6 +69,10 @@ T3_MAX_CARDS = 32
 # 4 MiB leaves ~7x headroom while keeping one hostile row from allocating
 # hundreds of megabytes inside a UI tick.
 T3_MAX_ROW_BYTES = 4 * 1024 * 1024
+# A per-row cap alone does not bound the tick: 128 active rows x 4 MiB is 512
+# MiB of Python before the panel ever sees it. Budget the whole read instead, so
+# a hostile DB costs a bounded slice of RAM no matter how many rows it holds.
+T3_MAX_TOTAL_BYTES = 16 * 1024 * 1024
 
 
 class ConfinedFileError(Exception):
@@ -5096,6 +5100,11 @@ def open_t3_db_fd(
     file, owner, mode via fstat, containment and ancestor chain via
     /proc/self/fd. Returns None (soft refusal) on any failure; the caller owns
     the descriptor.
+
+    This guards the MAIN file only. SQLite resolves a database name to its real
+    path and derives the `-wal`/`-shm` sidecars from that path, so the caller
+    must also open the database `immutable` to stop those unvalidated siblings
+    being consulted (see read_t3_agents).
     """
     own = os.getuid() if uid is None else uid
     trusted_uids: Sequence[int] = (own, 0) if ancestor_uids is None else tuple(ancestor_uids)
@@ -5118,7 +5127,13 @@ def open_t3_db_fd(
         # here and is judged where it really lives.
         descriptor = os.path.realpath(f"/proc/self/fd/{fd}")
         root_real = os.path.realpath(root)
-        if descriptor.endswith(" (deleted)") or not _within(descriptor, root_real):
+        # Containment is judged on the descriptor's own realpath. A name swapped
+        # after the open either still resolves (the validated inode, which is
+        # what we want) or fails to resolve at all; the latter surfaces as an
+        # SQLite open error and is refused below. Do NOT string-match on
+        # " (deleted)": that is a legitimate file name, and a deleted-but-open
+        # inode is a case SQLite refuses on its own.
+        if not _within(descriptor, root_real):
             raise _T3Refused("outside the trust root")
         if not _chain_trusted(descriptor, trusted_uids, root_real):
             raise _T3Refused("unsafe directory chain")
@@ -5149,11 +5164,16 @@ def read_t3_agents(
     after the check, so the file read is not the file validated. Instead the
     candidate is opened once with O_NOFOLLOW|O_NONBLOCK, and every check —
     regular file, owner, mode, realpath containment, ancestor chain — runs on
-    that open descriptor via fstat and /proc/self/fd. SQLite is then handed
-    `/proc/self/fd/<fd>`, which reads that same inode (verified: it keeps
-    reading the validated inode even after the name is replaced). O_NONBLOCK is
-    load-bearing: a FIFO planted in the window would otherwise block
-    sqlite3.connect() forever and wedge the whole collector tick.
+    that open descriptor via fstat and /proc/self/fd. O_NONBLOCK is load-bearing:
+    a FIFO planted in the window would otherwise block sqlite3.connect() forever.
+
+    The connection is `immutable=1`. Validating the main file is NOT enough:
+    SQLite resolves a name to its real path and derives `-wal`/`-shm` from it,
+    so a world-writable `statev2.sqlite-wal` dropped beside an honest DB would be
+    consulted and its rows would replace the validated content with no race at
+    all. immutable=1 is what makes the read "this inode only, no sidecars"; the
+    cost is that rows committed only to a live -wal are not seen, which for a
+    read-only status poll means the previous tick's view, never a forged one.
     """
     own = os.getuid()
     trusted_uids: Sequence[int] = (own, 0)
@@ -5176,7 +5196,10 @@ def read_t3_agents(
         now_ts = time.time() if now is None else float(now)
         cutoff_iso = datetime.fromtimestamp(now_ts - T3_RECENT_COMPLETED_SEC, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
-        db_uri = f"file:/proc/self/fd/{db_fd}?mode=ro"
+        # immutable=1: this inode only, never the unvalidated -wal/-shm siblings
+        # SQLite would otherwise derive from the resolved path. mode=ro keeps the
+        # guarantees read-only on top of that.
+        db_uri = f"file:/proc/self/fd/{db_fd}?mode=ro&immutable=1"
         conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
@@ -5204,6 +5227,10 @@ def read_t3_agents(
             if r["thread_id"]
         ]
 
+        # Rows are charged against one shared budget as they are read, so a DB
+        # full of maximal rows degrades to "fewer items described this tick",
+        # never to hundreds of megabytes allocated.
+        bytes_read = 0
         pending_reqs: Dict[str, Dict[str, Any]] = {}
         try:
             for r in cur.execute(
@@ -5212,6 +5239,10 @@ def read_t3_agents(
                  "WHERE status = 'pending' AND resolved_at IS NULL "
                  "ORDER BY created_at DESC LIMIT 64;") % T3_MAX_ROW_BYTES,
             ):
+                row_bytes = len(r["payload_json"] or "")
+                if bytes_read + row_bytes > T3_MAX_TOTAL_BYTES:
+                    break
+                bytes_read += row_bytes
                 tid = r["thread_id"]
                 if tid and tid not in pending_reqs:
                     pending_reqs[tid] = dict(r)
@@ -5235,6 +5266,10 @@ def read_t3_agents(
                  "WHERE status IN ('pending', 'running', 'waiting') "
                  "ORDER BY thread_id, ordinal DESC LIMIT 128;") % T3_MAX_ROW_BYTES,
             ):
+                row_bytes = len(r["payload_json"] or "")
+                if bytes_read + row_bytes > T3_MAX_TOTAL_BYTES:
+                    break
+                bytes_read += row_bytes
                 tid = r["thread_id"]
                 if tid:
                     active_items_by_tid.setdefault(tid, []).append(dict(r))
@@ -5249,6 +5284,10 @@ def read_t3_agents(
                  "FROM orchestration_v2_projection_provider_sessions "
                  "WHERE status != 'stopped' ORDER BY updated_at DESC LIMIT 64;") % T3_MAX_ROW_BYTES,
             ):
+                row_bytes = len(r["payload_json"] or "")
+                if bytes_read + row_bytes > T3_MAX_TOTAL_BYTES:
+                    break
+                bytes_read += row_bytes
                 tid = r["thread_id"]
                 if tid and tid not in live_ps_by_tid:
                     live_ps_by_tid[tid] = dict(r)

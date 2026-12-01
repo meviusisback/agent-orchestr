@@ -128,6 +128,9 @@ Panel {
     }
     var list = root.agents || []
     if (list.length > 0) {
+      // Derive the hint from BOTH flags and from which origin blocks control, so
+      // it never contradicts the buttons actually rendered: a card can be
+      // focusable but not killable, killable but not focusable, or neither.
       var focusable = false
       var controllable = false
       var blockedT3 = false
@@ -136,19 +139,25 @@ Panel {
         var a = list[i]
         if (!a || a.can_focus !== false) focusable = true
         if (!a || a.can_control !== false) controllable = true
-        if (a && a.can_focus === false) {
+        if (a && a.can_control === false) {
           var o = String(a.origin || "").toLowerCase()
           if (o === "t3") blockedT3 = true
-          else blockedRemote = true
+          else if (o === "hermes_peer" || o === "herdr_remote") blockedRemote = true
         }
       }
-      if (!focusable) {
-        // A windowless T3 server (documented, supported) leaves local threads
-        // non-focusable; that is not a remote read-only session.
-        if (blockedT3 && !blockedRemote) return "T3 Code threads are managed in T3 Code"
-        return "Remote sessions are read-only"
+      if (!focusable && !controllable) {
+        // Everything on screen is inert. Say WHY, by origin: a windowless local
+        // T3 server is not a remote session, and a local Hermes CLI server is
+        // not remote either — only the genuinely remote origins are.
+        if (blockedT3) return "T3 Code threads are managed in T3 Code"
+        if (blockedRemote) return "Remote sessions are read-only"
+        return "Cards are read-only"
       }
+      if (!focusable) return "Click to view · ✕ to terminate"
       if (!controllable) return "Click card to focus"
+      // Mixed set: some cards render ✕ and some do not, so do not promise it for
+      // every card.
+      if (blockedT3 || blockedRemote) return "Click card to focus · ✕ where available"
     }
     return "Click card to focus · ✕ to terminate"
   }

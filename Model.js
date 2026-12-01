@@ -61,7 +61,8 @@ function originIcon(origin) {
   var o = String(origin || "").toLowerCase()
   if (o === "orca") return ""
   if (o === "hermes_peer") return ""  // the agent icon already renders hermes.svg
-  if (o === "t3" || o.indexOf("desktop") >= 0) return "󰨇"
+  if (o === "t3") return ""           // dedicated assets/icons/t3.svg, not the desktop glyph
+  if (o.indexOf("desktop") >= 0) return "󰨇"
   if (o === "terminal") return ""
   return "󰘦"
 }
@@ -69,6 +70,7 @@ function originIcon(origin) {
 function originIconPath(origin) {
   var o = String(origin || "").toLowerCase()
   if (o === "orca") return "assets/icons/orca.svg"
+  if (o === "t3") return "assets/icons/t3.svg"
   return ""
 }
 
