@@ -5,6 +5,7 @@ import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -18,12 +19,12 @@ Panel {
   implicitWidth: root.barShowsText ? Math.max(dataButton.implicitWidth, Style.space(130)) : Style.bar.iconSlot
   implicitHeight: Style.bar.iconSlot
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.6)
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
-  readonly property color accent: Color.accent
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color accent: Commons.Color.accent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property color track: Style.selectedFillFor(foreground, Color.accent)
+  readonly property color track: Style.selectedFillFor(foreground, Commons.Color.accent)
 
   // Configuration settings
   readonly property int refreshIntervalSec: Math.max(1, Number(root.setting("refreshIntervalSec", 3)) || 3)
@@ -400,7 +401,7 @@ Panel {
           font.family: root.fontFamily
           font.pixelSize: Style.space(8)
           font.bold: true
-          color: (root.summary.working > 0 || root.summary.waiting > 0) ? Color.background : root.foreground
+          color: (root.summary.working > 0 || root.summary.waiting > 0) ? Commons.Color.background : root.foreground
         }
       }
     }
