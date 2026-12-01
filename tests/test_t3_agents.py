@@ -968,6 +968,98 @@ class TestT3StateReader(unittest.TestCase):
         self.assertGreater(unlimited, elapsed * 3,
                            "the query was cheap without the deadline too: test proves nothing")
 
+    def test_a_deadline_that_fires_mid_loop_refuses_the_partial_read(self):
+        """A partial card set must never be reported as a clean read.
+
+        The expensive join is a per-card lookup, so with a deadline that lands
+        mid-loop some cards are already built when the abort hits. Returning
+        ok=True there rendered a silently truncated bar (measured 1-3 of 40
+        cards) with no fallback — the exact failure the deadline exists to
+        prevent.
+        """
+        conn = _create_t3_db(self.db_path)
+        conn.execute("DROP TABLE projection_projects;")
+        conn.execute(
+            "CREATE VIEW projection_projects AS "
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3000000) "
+            "SELECT 'p1' AS project_id, 'proj-' || max(x) AS title, '/r' AS workspace_root FROM n;"
+        )
+        for i in range(40):
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (f"t-{i}", "p1", f"T{i}", "claude", _iso(self.now - 10), _iso(self.now - 1), "{}"),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (f"r-{i}", f"t-{i}", 1, "claude", "running", _iso(self.now - 10), None, "{}"),
+            )
+        conn.commit()
+        conn.close()
+
+        # A budget long enough to build SOME cards but not all of them: without
+        # the mid-loop guard this returns ok=True with a handful of cards.
+        with mock.patch.object(ac, "T3_QUERY_SECONDS", 0.8):
+            ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertFalse(ok, "a truncated card set must be refused, not reported ok")
+        self.assertEqual(cards, [])
+
+    def test_detail_fetch_does_not_scale_with_table_size(self):
+        """The per-card detail must be fetched for the whole set, not per thread.
+
+        Per-thread queries did one unindexed scan + temp sort each, so an honest
+        install with a big transcript blew the deadline and lost every card to the
+        fallback. A window function ranks once for all candidates instead.
+        """
+        conn = _create_t3_db(self.db_path)
+        conn.execute(
+            "INSERT INTO projection_projects(project_id, title, workspace_root) VALUES (?, ?, ?)",
+            ("p1", "app", "/home/alberto/repo/app"),
+        )
+        # A large amount of unrelated transcript history.
+        conn.executemany(
+            "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (f"ti{i}", f"old{i % 50}", f"r{i}", i, "assistant_message", "completed",
+                 _iso(self.now - 9000), json.dumps({"text": "x" * 600}))
+                for i in range(30000)
+            ],
+        )
+        for i in range(8):
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (f"live{i}", "p1", f"L{i}", "claude", _iso(self.now - 100), _iso(self.now - 60), "{}"),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (f"rl{i}", f"live{i}", 1, "claude", "completed", _iso(self.now - 100), _iso(self.now - 60), "{}"),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (f"la{i}", f"live{i}", f"rl{i}", 1, "assistant_message", "completed",
+                 _iso(self.now - 60), json.dumps({"text": f"finished {i}"})),
+            )
+        conn.commit()
+        conn.close()
+
+        started = time.monotonic()
+        ok, cards = ac.read_t3_agents(db_path=self.db_path, now=self.now, trust_root=self.base)
+        elapsed = time.monotonic() - started
+        self.assertTrue(ok)
+        self.assertEqual(len(cards), 8)
+        # Each completed card carries its own text, so the window function really
+        # resolved per thread rather than taking the newest row globally.
+        details = {c["pane_id"]: c["detail"] for c in cards}
+        for i in range(8):
+            self.assertEqual(details[f"t3:live{i}"], f"finished {i}")
+        self.assertLess(elapsed, 2.0,
+                        "detail fetch scaled with table size; it must scale with cards")
+
     def test_repeated_reads_do_not_leak_descriptors(self):
         """open_t3_db_fd hands back an fd; every path must close it."""
         conn = _create_t3_db(self.db_path)

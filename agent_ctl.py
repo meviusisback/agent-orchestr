@@ -5050,57 +5050,59 @@ def _t3_working_detail(run_status: str, running_items: List[Dict[str, Any]]) -> 
     return "Working…"
 
 
-def _t3_completed_detail(cur: sqlite3.Cursor, thread_id: str, run_id: Optional[str]) -> str:
-    """Fetch a concise summary from the latest assistant message of a completed T3 run."""
-    try:
-        if run_id:
-            row = cur.execute(
-                ("SELECT substr(payload_json, 1, %d) AS payload_json FROM orchestration_v2_projection_turn_items "
-                 "WHERE thread_id = ? AND run_id = ? AND type = 'assistant_message' "
-                 "ORDER BY ordinal DESC LIMIT 1;") % T3_MAX_ROW_BYTES,
-                (thread_id, run_id),
-            ).fetchone()
-        else:
-            row = cur.execute(
-                ("SELECT substr(payload_json, 1, %d) AS payload_json FROM orchestration_v2_projection_turn_items "
-                 "WHERE thread_id = ? AND type = 'assistant_message' "
-                 "ORDER BY ordinal DESC LIMIT 1;") % T3_MAX_ROW_BYTES,
-                (thread_id,),
-            ).fetchone()
-        if row:
-            payload = _safe_json_dict(row["payload_json"])
-            text = payload.get("text")
-            if isinstance(text, str) and text.strip():
-                line = extract_first_line(text, 120)
-                if line:
-                    return line
-    except Exception:
-        pass
-    return "Task completed"
-
-
-def _t3_error_detail(cur: sqlite3.Cursor, thread_id: str, run_id: Optional[str], ps_payload: Dict[str, Any]) -> str:
-    """Fetch a concise error message for a failed T3 run."""
-    try:
-        if run_id:
-            row = cur.execute(
-                ("SELECT substr(payload_json, 1, %d) AS payload_json FROM orchestration_v2_projection_turn_items "
-                 "WHERE thread_id = ? AND run_id = ? AND type = 'error' "
-                 "ORDER BY ordinal DESC LIMIT 1;") % T3_MAX_ROW_BYTES,
-                (thread_id, run_id),
-            ).fetchone()
-            if row:
-                payload = _safe_json_dict(row["payload_json"])
-                failure = payload.get("failure") if isinstance(payload.get("failure"), dict) else {}
-                msg = failure.get("message") or payload.get("title") or ""
-                if isinstance(msg, str) and msg.strip():
-                    return extract_first_line(msg, 120)
-    except Exception:
-        pass
+def _t3_error_fallback(ps_payload: Dict[str, Any]) -> str:
+    """Error detail from the provider session when the turn item has none."""
     last_err = ps_payload.get("lastError")
     if isinstance(last_err, str) and last_err.strip():
         return extract_first_line(last_err, 120)
     return "Run failed"
+
+
+def _t3_latest_turn_texts(
+    cur: sqlite3.Cursor, thread_ids: Sequence[str],
+) -> Dict[str, Dict[str, str]]:
+    """Fetch the latest assistant/error text for MANY threads in ONE query.
+
+    Asking per thread meant one unindexed scan + temp sort per card, so cost was
+    (cards x table size): a 483 MiB honest install blew the 4 s budget and lost
+    every card to the fallback. A window function ranks rows once for the whole
+    candidate set — measured 36 ms where 32 per-thread queries took 1000 ms on
+    the same table — so cost tracks the threads we render, not the row count.
+    """
+    wanted = [t for t in thread_ids if t]
+    if not wanted:
+        return {}
+    placeholders = ",".join("?" for _ in wanted)
+    out: Dict[str, Dict[str, str]] = {}
+    try:
+        rows = cur.execute(
+            ("SELECT thread_id, type, substr(payload_json, 1, %d) AS payload_json FROM ("
+             "  SELECT thread_id, type, payload_json,"
+             "         ROW_NUMBER() OVER (PARTITION BY thread_id, type ORDER BY ordinal DESC) AS rn"
+             "  FROM orchestration_v2_projection_turn_items"
+             "  WHERE type IN ('assistant_message', 'error') AND thread_id IN (%s)"
+             ") WHERE rn = 1;") % (T3_MAX_ROW_BYTES, placeholders),
+            tuple(wanted),
+        ).fetchall()
+    except Exception:
+        return {}
+    for row in rows:
+        payload = _safe_json_dict(row["payload_json"])
+        slot = out.setdefault(row["thread_id"], {})
+        if row["type"] == "assistant_message":
+            text = payload.get("text")
+            if isinstance(text, str) and text.strip():
+                line = extract_first_line(text, 120)
+                if line:
+                    slot["assistant"] = line
+        else:
+            failure = payload.get("failure") if isinstance(payload.get("failure"), dict) else {}
+            msg = failure.get("message") or payload.get("title") or ""
+            if isinstance(msg, str) and msg.strip():
+                line = extract_first_line(msg, 120)
+                if line:
+                    slot["error"] = line
+    return out
 
 
 class _T3Refused(Exception):
@@ -5222,22 +5224,26 @@ def read_t3_agents(
     Returns ``(db_readable, cards)``. ``db_readable`` is True only when a
     validated v2 database was opened and queried cleanly, which lets the
     standalone scanner drop raw T3 child processes without duplicating them.
+    A read that hit the query deadline, or whose thread loop raised for every
+    candidate, reports False so the caller falls back to raw process cards
+    rather than rendering a partial snapshot.
 
     The lease is taken on the DESCRIPTOR, not the path. Validating a name and
     then reopening it is a swap window: a same-uid writer can replace the name
     after the check, so the file read is not the file validated. Instead the
     candidate is opened once with O_NOFOLLOW|O_NONBLOCK, and every check —
     regular file, owner, mode, realpath containment, ancestor chain — runs on
-    that open descriptor via fstat and /proc/self/fd. O_NONBLOCK is load-bearing:
-    a FIFO planted in the window would otherwise block sqlite3.connect() forever.
+    that open descriptor via fstat and /proc/self/fd. The connection then uses
+    `file:/proc/self/fd/<fd>?mode=ro`, so SQLite reads that same inode.
+    O_NONBLOCK is load-bearing: a FIFO planted in the window would otherwise
+    block sqlite3.connect() forever.
 
-    The connection is `immutable=1`. Validating the main file is NOT enough:
-    SQLite resolves a name to its real path and derives `-wal`/`-shm` from it,
-    so a world-writable `statev2.sqlite-wal` dropped beside an honest DB would be
-    consulted and its rows would replace the validated content with no race at
-    all. immutable=1 is what makes the read "this inode only, no sidecars"; the
-    cost is that rows committed only to a live -wal are not seen, which for a
-    read-only status poll means the previous tick's view, never a forged one.
+    Validating the main file is NOT enough on its own: SQLite resolves the
+    database to its real path and derives `-wal`/`-shm` from it, so a
+    world-writable sidecar dropped beside an honest DB would be consulted and
+    could replace the validated rows. t3_sidecars_trusted() validates each
+    existing sibling the same way (see its docstring for the honest limit of
+    that check) — an existing but untrusted sidecar refuses the read.
     """
     own = os.getuid()
     trusted_uids: Sequence[int] = (own, 0)
@@ -5278,10 +5284,20 @@ def read_t3_agents(
         # Hard deadline. Byte caps bound what we ALLOCATE; this bounds what SQLite
         # is allowed to COMPUTE, so a recursive view or a pathological join aborts
         # instead of running past the panel's stall timer and blanking every card.
-        deadline = time.monotonic() + T3_QUERY_SECONDS
+        # Clamp to what is left of the whole status build's budget: T3 runs late
+        # in scan_standalone_agents, and a tick that already spent 14s elsewhere
+        # must not add a fresh 4s and blow the panel's 18s stall timer.
+        budget = _tick_budget(T3_QUERY_SECONDS)
+        if budget <= 0:
+            return False, []
+        deadline = time.monotonic() + budget
+        aborted = {"hit": False}
 
         def _abort_on_deadline() -> int:
-            return 1 if time.monotonic() > deadline else 0
+            if time.monotonic() > deadline:
+                aborted["hit"] = True
+                return 1
+            return 0
 
         conn.set_progress_handler(_abort_on_deadline, T3_QUERY_STEP_BUDGET)
 
@@ -5319,7 +5335,7 @@ def read_t3_agents(
                  "WHERE status = 'pending' AND resolved_at IS NULL "
                  "ORDER BY created_at DESC LIMIT 64;") % T3_MAX_ROW_BYTES,
             ):
-                row_bytes = len(r["payload_json"] or "")
+                row_bytes = len((r["payload_json"] or "").encode("utf-8", "replace"))
                 if bytes_read + row_bytes > T3_MAX_REQS_BYTES:
                     continue
                 bytes_read += row_bytes
@@ -5347,7 +5363,7 @@ def read_t3_agents(
                  "WHERE status IN ('pending', 'running', 'waiting') "
                  "ORDER BY thread_id, ordinal DESC LIMIT 128;") % T3_MAX_ROW_BYTES,
             ):
-                row_bytes = len(r["payload_json"] or "")
+                row_bytes = len((r["payload_json"] or "").encode("utf-8", "replace"))
                 if bytes_read + row_bytes > T3_MAX_ITEMS_BYTES:
                     continue
                 bytes_read += row_bytes
@@ -5366,7 +5382,7 @@ def read_t3_agents(
                  "FROM orchestration_v2_projection_provider_sessions "
                  "WHERE status != 'stopped' ORDER BY updated_at DESC LIMIT 64;") % T3_MAX_ROW_BYTES,
             ):
-                row_bytes = len(r["payload_json"] or "")
+                row_bytes = len((r["payload_json"] or "").encode("utf-8", "replace"))
                 if bytes_read + row_bytes > T3_MAX_SESSIONS_BYTES:
                     continue
                 bytes_read += row_bytes
@@ -5417,6 +5433,10 @@ def read_t3_agents(
             win_title = ""
             win_is_focused = False
             can_focus = False
+
+        # One grouped fetch for every candidate's latest message/error text,
+        # instead of one unindexed scan per card inside the loop.
+        detail_texts = _t3_latest_turn_texts(cur, candidate_tids)
 
         cards: List[Dict[str, Any]] = []
         thread_errors = 0
@@ -5523,10 +5543,10 @@ def read_t3_agents(
                     detail_raw = _t3_working_detail(run_status, running_items)
                 elif run_status == "failed" and not settled_at and not is_snoozed and is_recent_completion:
                     status = "error"
-                    detail_raw = _t3_error_detail(cur, tid, run_id, ps_payload)
+                    detail_raw = (detail_texts.get(tid) or {}).get("error") or _t3_error_fallback(ps_payload)
                 elif run_status == "completed" and not settled_at and not is_snoozed and is_recent_completion:
                     status = "completed"
-                    detail_raw = _t3_completed_detail(cur, tid, run_id)
+                    detail_raw = (detail_texts.get(tid) or {}).get("assistant") or "Task completed"
                 elif ps_row and not ps_is_shared and not is_snoozed:
                     # "Warm" means recently touched. An install that crashed
                     # without writing a 'stopped' row would otherwise leave a
@@ -5546,6 +5566,7 @@ def read_t3_agents(
                 )
                 driver_name = ps_row.get("driver") if ps_row else None
                 agent_type, agent_display = normalize_t3_provider(provider_name, driver_name)
+                agent_display = redact_secrets(agent_display)
 
                 run_ms = run_payload.get("modelSelection") if isinstance(run_payload.get("modelSelection"), dict) else {}
                 t_ms = t_payload.get("modelSelection") if isinstance(t_payload.get("modelSelection"), dict) else {}
@@ -5612,6 +5633,12 @@ def read_t3_agents(
         # so the caller falls back to raw T3 processes instead of silently
         # showing nothing while claiming the DB was fine.
         if thread_errors and not cards:
+            return False, []
+        # A deadline that fires MID-LOOP leaves a partial card set. Reporting
+        # that as a clean read renders a silently truncated bar (measured: 9-14
+        # of 32 cards) with no fallback, which is exactly what the deadline exists
+        # to prevent. A partial snapshot is not a snapshot: fall back instead.
+        if aborted["hit"]:
             return False, []
         return True, cards
     except Exception:
