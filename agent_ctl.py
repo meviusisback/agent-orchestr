@@ -5086,32 +5086,21 @@ class _T3Refused(Exception):
     """Internal: a descriptor failed a confinement check."""
 
 
-def open_t3_db_fd(
-    candidate: str,
-    root: str,
-    uid: Optional[int] = None,
-    ancestor_uids: Optional[Sequence[int]] = None,
+def _open_validated_t3_file(
+    path: str,
+    root_real: str,
+    own: int,
+    trusted_uids: Sequence[int],
 ) -> Optional[int]:
-    """Open the T3 DB and validate the DESCRIPTOR, returning it only if trusted.
+    """Open one T3 file (main DB or a sidecar) and validate its DESCRIPTOR.
 
     Validating a path and then reopening it is a swap window: a same-uid writer
     can replace the name after the check, so the file read would not be the file
-    validated. Every check here runs on the opened descriptor instead — regular
-    file, owner, mode via fstat, containment and ancestor chain via
-    /proc/self/fd. Returns None (soft refusal) on any failure; the caller owns
-    the descriptor.
-
-    This guards the MAIN file only. SQLite resolves a database name to its real
-    path and derives the `-wal`/`-shm` sidecars from that path, so the caller
-    must also open the database `immutable` to stop those unvalidated siblings
-    being consulted (see read_t3_agents).
+    validated. Every check runs on the opened descriptor instead — regular file,
+    owner, mode via fstat, containment and ancestor chain via /proc/self/fd.
     """
-    own = os.getuid() if uid is None else uid
-    trusted_uids: Sequence[int] = (own, 0) if ancestor_uids is None else tuple(ancestor_uids)
-    if not candidate or not root:
-        return None
     try:
-        fd = os.open(candidate, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
     try:
@@ -5122,17 +5111,11 @@ def open_t3_db_fd(
             raise _T3Refused("not owned by this user")
         if stat.S_IMODE(info.st_mode) & HERMES_CONFINE_MODE:
             raise _T3Refused("group/other writable")
-        # The descriptor is the authority: realpath of the fd resolves the inode
-        # actually opened, so a swap before the open lands on the planted file
-        # here and is judged where it really lives.
         descriptor = os.path.realpath(f"/proc/self/fd/{fd}")
-        root_real = os.path.realpath(root)
-        # Containment is judged on the descriptor's own realpath. A name swapped
-        # after the open either still resolves (the validated inode, which is
-        # what we want) or fails to resolve at all; the latter surfaces as an
-        # SQLite open error and is refused below. Do NOT string-match on
-        # " (deleted)": that is a legitimate file name, and a deleted-but-open
-        # inode is a case SQLite refuses on its own.
+        # A name swapped before the open lands on the planted file here and is
+        # judged where it really lives. Do NOT string-match on " (deleted)":
+        # that is a legitimate file name, and a deleted-but-open inode is a case
+        # SQLite refuses on its own.
         if not _within(descriptor, root_real):
             raise _T3Refused("outside the trust root")
         if not _chain_trusted(descriptor, trusted_uids, root_real):
@@ -5144,6 +5127,67 @@ def open_t3_db_fd(
         except OSError:
             pass
         return None
+
+
+def open_t3_db_fd(
+    candidate: str,
+    root: str,
+    uid: Optional[int] = None,
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Optional[int]:
+    """Open the T3 DB main file and validate its DESCRIPTOR, or refuse (None).
+
+    The caller owns the returned descriptor. This guards the MAIN file; see
+    t3_readable_db for why the -wal/-shm sidecars are the caller's problem too.
+    """
+    own = os.getuid() if uid is None else uid
+    trusted_uids: Sequence[int] = (own, 0) if ancestor_uids is None else tuple(ancestor_uids)
+    if not candidate or not root:
+        return None
+    return _open_validated_t3_file(candidate, os.path.realpath(root), own, trusted_uids)
+
+
+def t3_readable_db(real_db: str, root: str) -> Optional[str]:
+    """Return a SQLite URI that can only see VALIDATED files, or None to refuse.
+
+    SQLite resolves a database name to its real path and derives the `-wal` and
+    `-shm` sidecars from that path, so validating only the main file is not
+    enough: a world-writable `statev2.sqlite-wal` dropped beside an honest DB was
+    consulted and its rows replaced the validated content with no race at all.
+
+    Opening `immutable=1` would stop that, but T3 keeps a writer open and the
+    newest rows can live in the WAL, so an immutable read silently shows a stale
+    (in the worst case empty) picture of an actively working app. Instead every
+    file SQLite may consult is validated the same way the main file is, and the
+    text-format value is downgraded to an ordinary immutable URI — which makes
+    SQLite tolerate a missing -wal while still reading the validated sibling
+    when one exists.
+    """
+    root_real = os.path.realpath(root)
+    own = os.getuid()
+    trusted_uids: Sequence[int] = (own, 0)
+
+    fds: List[int] = []
+    try:
+        for suffix in ("", "-wal", "-shm"):
+            path = real_db + suffix
+            fd = _open_validated_t3_file(path, root_real, own, trusted_uids)
+            if fd is None:
+                if suffix == "":
+                    return None
+                # A sidecar that exists but fails validation is an attack, not
+                # an absence: refuse the whole read rather than fall back.
+                if os.path.lexists(path):
+                    return None
+                continue
+            fds.append(fd)
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return f"file:{quote(real_db, safe='/')}?mode=ro"
 
 
 def read_t3_agents(
@@ -5196,10 +5240,10 @@ def read_t3_agents(
         now_ts = time.time() if now is None else float(now)
         cutoff_iso = datetime.fromtimestamp(now_ts - T3_RECENT_COMPLETED_SEC, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
-        # immutable=1: this inode only, never the unvalidated -wal/-shm siblings
-        # SQLite would otherwise derive from the resolved path. mode=ro keeps the
-        # guarantees read-only on top of that.
-        db_uri = f"file:/proc/self/fd/{db_fd}?mode=ro&immutable=1"
+        real_db = os.path.realpath(f"/proc/self/fd/{db_fd}")
+        db_uri = t3_readable_db(real_db, root)
+        if db_uri is None:
+            return False, []
         conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
