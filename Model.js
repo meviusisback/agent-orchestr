@@ -17,11 +17,14 @@ function statusColor(status, fg, accent, urgent) {
   return Qt.darker(fg || "#FFFFFF", 1.8)
 }
 
-function statusBadgeText(status) {
+function statusBadgeText(status, waitingKind) {
   var s = String(status || "").toLowerCase()
   if (s === "completed" || s === "done") return "DONE ✓"
   if (s === "working") return "ACTIVE"
-  if (s === "waiting") return "PROMPT"
+  if (s === "waiting") {
+    // Waiting on an approval is not the same affordance as a question.
+    return String(waitingKind || "").toLowerCase() === "approval" ? "APPROVAL" : "PROMPT"
+  }
   if (s === "error") return "ERROR"
   if (s === "unknown") return "UNKNOWN"
   return "IDLE"

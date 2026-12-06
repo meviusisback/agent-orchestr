@@ -105,6 +105,7 @@ ORCA_RECENT_ACTIVE_SEC = 1800     # live lease OR updatedAt within this window
 ORCA_RECENT_COMPLETED_SEC = 1800  # settled+success stays completed this long
 ORCA_MAX_CANDIDATES = 64          # records considered per read (ordered)
 ORCA_MAX_CARDS = 32               # cards emitted per read, like T3
+ORCA_MAX_RECORD_BYTES = 4 * 1024 * 1024  # whole record_json bound BEFORE json_extract
 ORCA_MAX_PROMPT_BYTES = 256 * 1024     # one prompt payload cap before JSON parse
 ORCA_QUERY_STEP_BUDGET = 1000     # VM instructions between deadline checks
 ORCA_QUERY_SECONDS = 4.0          # wall clock allowed for the whole read
@@ -3572,10 +3573,14 @@ _ORCA_CACHE_TTL = 5.0  # seconds; keeps repeated fetch cycles cheap
 # Orca window is dropped. When the DB is unreadable it becomes an inert Orca
 # process card instead of a generic terminal card (mirrors the T3 fallback).
 _ORCA_DB_READABLE = False
-# Rows the Orca reader could not represent this tick (invalid JSON or an
-# unusable identity). Surfaced in the status snapshot so a degraded read is
-# visible instead of silently rendering fewer cards.
+# Records the Orca reader could not represent this tick (invalid JSON,
+# oversized record_json, unusable identity, or a cap overflow). A non-zero
+# count means cards may be missing, even though the read itself worked.
 _ORCA_DB_SKIPPED = 0
+# Non-empty only when the READ itself failed (untrusted/missing tables, budget,
+# query error, deadline). Kept separate from the record count so "nothing was
+# dropped" and "nothing was read" cannot be confused.
+_ORCA_READ_DEGRADED = ""
 
 # Map an Orca terminal to a known agent type from its cleaned title. Titles
 # like "Hermes", "OMP" or "Pi" are set by Orca's own tab-title detection.
@@ -4721,16 +4726,14 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
                 card_pids = [pid for pid in db_by_prefix[term_workspace_prefix]
                              if pid is not None]
                 term_pid = _orca_terminal_pid(term)
-                if term_pid is not None:
-                    if term_pid in card_pids:
-                        continue
-                    if not card_pids:
-                        continue
-                elif not card_pids:
+                if term_pid is not None and card_pids and term_pid in card_pids:
                     continue
-                # A pid exists on one side and does not match, or only the DB
-                # side has one: this is a different (or unprovable) agent, so
-                # keep its terminal card instead of suppressing a real agent.
+                if term_pid is None and not card_pids:
+                    continue
+                # Trade: a known pid that does not match, or a pid known on one
+                # side and unknown on the other, cannot prove this is the same
+                # session. Keep the terminal card; a visible duplicate is safer
+                # than a silently missing agent.
             if db_readable and cwd and os.path.normpath(cwd) in db_workspace_paths:
                 continue
             repo_name = os.path.basename(cwd.rstrip("/")) if cwd else ""
@@ -5611,6 +5614,51 @@ def normalize_orca_provider(provider: Any) -> Tuple[str, str]:
     return raw, redact_secrets(display)[:40]
 
 
+def _orca_name_present(parent_fd: int, name: str) -> bool:
+    """True when a directory entry exists, including a symlink or a FIFO."""
+    try:
+        os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _orca_set_read_degraded(reason: str) -> None:
+    """Record why a read produced no/partial data (empty reason clears it)."""
+    global _ORCA_READ_DEGRADED
+    _ORCA_READ_DEGRADED = str(reason or "")[:120]
+
+
+def _orca_db_candidate_present(
+    db_path: Optional[str],
+    trust_root: Optional[str],
+    own: int,
+    trusted_uids: Sequence[int],
+) -> bool:
+    """Diagnostic only: is there a DB name to refuse?
+
+    A missing Orca install is not a degraded read, so an absent name must stay
+    silent; a name that exists but cannot be validated is a refusal and gets a
+    reason. This never decides trust — the descriptor checks still do that.
+    """
+    home = validated_home(own, trusted_uids)
+    root = trust_root if trust_root is not None else home
+    if not root:
+        return False
+    if db_path is not None:
+        if not db_path or not os.path.isabs(db_path):
+            return False
+        candidate = os.path.abspath(db_path)
+    else:
+        candidate = os.path.join(os.path.realpath(root), ".config", "orca", ORCA_STATE_DB_NAME)
+    try:
+        return os.path.lexists(candidate)
+    except OSError:
+        return False
+
+
 def read_orca_sessions(
     db_path: Optional[str] = None,
     now: Optional[float] = None,
@@ -5633,10 +5681,15 @@ def read_orca_sessions(
     """
     own = os.getuid() if uid is None else uid
     trusted_uids: Sequence[int] = (own, 0)
-    global _ORCA_DB_SKIPPED
+    global _ORCA_DB_SKIPPED, _ORCA_READ_DEGRADED
     _ORCA_DB_SKIPPED = 0
+    _ORCA_READ_DEGRADED = ""
     held = _orca_hold_db_dir(db_path, trust_root, own, trusted_uids)
     if held is None:
+        # Absent is normal (no Orca install); present-but-refused is a degraded
+        # read and must not look like "nothing was dropped".
+        if _orca_db_candidate_present(db_path, trust_root, own, trusted_uids):
+            _orca_set_read_degraded("state DB refused")
         return False, []
     dir_fd, db_name, root_real = held
     db_fd: Optional[int] = None
@@ -5644,8 +5697,14 @@ def read_orca_sessions(
     try:
         db_fd = _orca_open_file_at(dir_fd, db_name, root_real, own, trusted_uids)
         if db_fd is None:
+            # The directory may be fine and the DB simply absent (no Orca
+            # install): that is not a degraded read. A name that exists but
+            # cannot be validated is.
+            if _orca_name_present(dir_fd, db_name):
+                _orca_set_read_degraded("state DB refused")
             return False, []
         if not _orca_sidecars_trusted(dir_fd, db_name, root_real, own, trusted_uids):
+            _orca_set_read_degraded("state DB sidecar refused")
             return False, []
 
         db_uri = f"file:/proc/self/fd/{db_fd}?mode=ro"
@@ -5658,6 +5717,7 @@ def read_orca_sessions(
 
         budget = _tick_budget(ORCA_QUERY_SECONDS)
         if budget <= 0:
+            _orca_set_read_degraded("read budget exhausted")
             return False, []
         deadline = time.monotonic() + budget
         aborted = {"hit": False}
@@ -5671,57 +5731,88 @@ def read_orca_sessions(
         conn.set_progress_handler(_abort_on_deadline, ORCA_QUERY_STEP_BUDGET)
 
         required = ("agent_session_records", "journal_chat_state", "journal_items")
-        present = {
-            r["name"]
-            for r in cur.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?);",
-                required,
-            )
-        }
+        try:
+            present = {
+                r["name"]
+                for r in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?);",
+                    required,
+                )
+            }
+        except Exception:
+            _orca_set_read_degraded("schema query failed")
+            return False, []
         if present != set(required):
+            _orca_set_read_degraded("state DB schema missing")
             return False, []
 
         now_ts = time.time() if now is None else float(now)
         now_ms = int(now_ts * 1000)
         cutoff_ms = now_ms - ORCA_RECENT_ACTIVE_SEC * 1000
         # Bounded live slice: a live lease OR a recent update, newest first.
-        # Select ONLY the fields the card needs. Pulling the whole record_json
-        # through a 4 MiB substr made a large pasted lastTurn.prompt silently
-        # drop the session when the truncated JSON failed to parse; json_extract
-        # projects the fields and caps the one unbounded string at the SQL layer.
-        candidate_rows = cur.execute(
-            "SELECT session_id, "
-            "  json_extract(record_json, '$.sessionId') AS record_session_id, "
-            "  json_extract(record_json, '$.provider') AS provider, "
-            "  json_extract(record_json, '$.location.workspaceId') AS workspace_id, "
-            "  json_extract(record_json, '$.location.workspaceKind') AS workspace_kind, "
-            "  COALESCE(json_extract(record_json, '$.updatedAt'), 0) AS updated_ms, "
-            "  json_extract(record_json, '$.lastTurn.state') AS last_state, "
-            "  json_extract(record_json, '$.lastTurn.at') AS last_turn_at, "
-            "  json_extract(record_json, '$.lastTurn.outcome') AS last_outcome, "
-            "  substr(COALESCE(json_extract(record_json, '$.lastTurn.prompt'), ''), 1, ?) "
-            "      AS last_prompt, "
-            "  json_extract(record_json, '$.options.model') AS model, "
-            "  json_extract(record_json, '$.lease.claimStatus') AS claim_status, "
-            "  json_extract(record_json, '$.lease.ownerProcess.pid') AS owner_pid, "
-            "  json_extract(record_json, '$.lastRunPlacement.agent.pid') AS placement_pid "
-            "FROM agent_session_records "
-            "WHERE json_valid(record_json) "
-            "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
-            "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) "
-            "ORDER BY COALESCE(json_extract(record_json, '$.updatedAt'), 0) DESC "
-            "LIMIT ?;",
-            (ORCA_MAX_PROMPT_BYTES, cutoff_ms, ORCA_MAX_CANDIDATES),
-        ).fetchall()
-
-        # A malformed record is not readable for any field; count it so the
-        # snapshot can show a degraded read instead of a quietly missing card.
+        # Select ONLY the fields the card needs. The old reader pulled a 4 MiB
+        # substr of record_json and dropped the session when a large pasted
+        # lastTurn.prompt truncated the JSON; the bound is now applied to the
+        # whole record BEFORE extraction, and a non-text prompt is never
+        # serialised (objects/arrays would otherwise materialise first).
         try:
-            skipped_records = int(cur.execute(
+            candidate_rows = cur.execute(
+                "SELECT session_id, "
+                "  json_extract(record_json, '$.sessionId') AS record_session_id, "
+                "  json_extract(record_json, '$.provider') AS provider, "
+                "  json_extract(record_json, '$.location.workspaceId') AS workspace_id, "
+                "  json_extract(record_json, '$.location.workspaceKind') AS workspace_kind, "
+                "  COALESCE(json_extract(record_json, '$.updatedAt'), 0) AS updated_ms, "
+                "  json_extract(record_json, '$.lastTurn.state') AS last_state, "
+                "  json_extract(record_json, '$.lastTurn.at') AS last_turn_at, "
+                "  json_extract(record_json, '$.lastTurn.outcome') AS last_outcome, "
+                "  CASE json_type(record_json, '$.lastTurn.prompt') "
+                "    WHEN 'text' THEN substr(json_extract(record_json, '$.lastTurn.prompt'), 1, ?) "
+                "    ELSE '' END AS last_prompt, "
+                "  json_extract(record_json, '$.options.model') AS model, "
+                "  json_extract(record_json, '$.lease.claimStatus') AS claim_status, "
+                "  json_extract(record_json, '$.lease.ownerProcess.pid') AS owner_pid, "
+                "  json_extract(record_json, '$.lastRunPlacement.agent.pid') AS placement_pid "
+                "FROM agent_session_records "
+                "WHERE json_valid(record_json) "
+                "  AND length(record_json) <= ? "
+                "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
+                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) "
+                "ORDER BY COALESCE(json_extract(record_json, '$.updatedAt'), 0) DESC "
+                "LIMIT ?;",
+                (ORCA_MAX_PROMPT_BYTES, ORCA_MAX_RECORD_BYTES, cutoff_ms, ORCA_MAX_CANDIDATES),
+            ).fetchall()
+        except Exception:
+            _orca_set_read_degraded("record query failed")
+            return False, []
+
+        # Count what the bounded slice leaves out, so the snapshot can show a
+        # degraded read/record count instead of quietly rendering fewer cards.
+        skipped_records = 0
+        try:
+            skipped_records += int(cur.execute(
                 "SELECT COUNT(*) FROM agent_session_records WHERE NOT json_valid(record_json);"
             ).fetchone()[0] or 0)
         except Exception:
-            skipped_records = 0
+            pass
+        try:
+            skipped_records += int(cur.execute(
+                "SELECT COUNT(*) FROM agent_session_records "
+                "WHERE json_valid(record_json) AND length(record_json) > ? "
+                "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
+                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?);",
+                (ORCA_MAX_RECORD_BYTES, cutoff_ms),
+            ).fetchone()[0] or 0)
+            live_total = int(cur.execute(
+                "SELECT COUNT(*) FROM agent_session_records "
+                "WHERE json_valid(record_json) AND length(record_json) <= ? "
+                "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
+                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?);",
+                (ORCA_MAX_RECORD_BYTES, cutoff_ms),
+            ).fetchone()[0] or 0)
+            skipped_records += max(0, live_total - len(candidate_rows))
+        except Exception:
+            pass
 
         candidates: List[Dict[str, Any]] = []
         seen_ids: Set[str] = set()
@@ -5760,8 +5851,8 @@ def read_orca_sessions(
                 },
             }
             candidates.append({"session_id": session_id, "record": record})
-        _ORCA_DB_SKIPPED = skipped_records
         if not candidates:
+            _ORCA_DB_SKIPPED = skipped_records
             return True, []
 
         ids = [c["session_id"] for c in candidates]
@@ -5796,12 +5887,17 @@ def read_orca_sessions(
                 aggregate[str(row["session_id"])] = row
         except Exception:
             if aborted["hit"]:
-                return False, []
+                _orca_set_read_degraded("query deadline")
+            else:
+                _orca_set_read_degraded("journal query failed")
+            _ORCA_DB_SKIPPED = skipped_records
             return False, []
 
         cards: List[Dict[str, Any]] = []
         for candidate in candidates:
             if aborted["hit"]:
+                _orca_set_read_degraded("query deadline")
+                _ORCA_DB_SKIPPED = skipped_records + max(0, len(candidates) - len(cards))
                 return False, []
             session_id = candidate["session_id"]
             record = candidate["record"]
@@ -5837,6 +5933,7 @@ def read_orca_sessions(
                 )
 
                 has_question = False
+                waiting_kind = None
                 if running_turn or live_work:
                     status = "working"
                     detail = "Live work" if live_work and not running_turn else "Turn running"
@@ -5845,6 +5942,9 @@ def read_orca_sessions(
                     # Only a real question row carries the question affordance;
                     # an approval row says "Waiting for approval" in detail.
                     has_question = pending_question
+                    waiting_kind = ("approval" if pending_approval
+                                    else "question" if pending_question
+                                    else None)
                     detail = ("Waiting for approval" if pending_approval
                               else "Waiting for input" if pending_question
                               else "Waiting for input")
@@ -5937,6 +6037,9 @@ def read_orca_sessions(
                     "model": model_name,
                     "session_path": "",
                     "has_question": has_question,
+                    # The panel keys its badge/affordance off this, not off the
+                    # generic `waiting` status: an approval is not a question.
+                    "waiting_kind": waiting_kind,
                     "can_focus": False,
                     "can_control": False,
                     "_workspace_path": os.path.normpath(worktree_path) if worktree_path else "",
@@ -5955,7 +6058,9 @@ def read_orca_sessions(
             except Exception:
                 continue
 
+        _ORCA_DB_SKIPPED = skipped_records + max(0, len(candidates) - len(cards))
         if aborted["hit"]:
+            _orca_set_read_degraded("query deadline")
             return False, []
         return True, cards
     except Exception:
@@ -7394,6 +7499,7 @@ def fetch_all_agents() -> Dict[str, Any]:
         "hermes_peers": peer_status,
         "orca_connected": bool(query_orca_terminals()),
         "orca_skipped_records": _ORCA_DB_SKIPPED,
+        "orca_read_degraded": _ORCA_READ_DEGRADED,
         "summary": {
             "total": total,
             "working": working_count,
@@ -8608,6 +8714,7 @@ def dump_status_json(data: Dict[str, Any]) -> str:
         ],
         "orca_connected": bool(payload.get("orca_connected", False)),
         "orca_skipped_records": _bounded_number(payload.get("orca_skipped_records") or 0),
+        "orca_read_degraded": _clip_text(payload.get("orca_read_degraded"), 120),
         "summary": counts,
         "agents": [],
         "workspaces": [],

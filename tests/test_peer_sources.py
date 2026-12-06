@@ -1291,7 +1291,7 @@ class PeerFooterDiagnostics(unittest.TestCase):
         return bad
 
     @staticmethod
-    def footer_hint(rows, agents, kill_error="", orca_skipped=0):
+    def footer_hint(rows, agents, kill_error="", orca_skipped=0, orca_reason=""):
         """Mirror of Panel.qml footerHint().
 
         Kept faithful to the QML: if this drifts, the test asserts a string the
@@ -1300,10 +1300,12 @@ class PeerFooterDiagnostics(unittest.TestCase):
         """
         if kill_error:
             return "Terminate failed: " + kill_error
+        if orca_reason:
+            return "Orca read degraded: " + orca_reason
         if int(orca_skipped or 0) > 0:
-            return ("1 Orca session unreadable · check the state DB"
+            return ("1 Orca record skipped · check the state DB"
                     if int(orca_skipped) == 1
-                    else f"{int(orca_skipped)} Orca sessions unreadable · check the state DB")
+                    else f"{int(orca_skipped)} Orca records skipped · check the state DB")
         problems = PeerFooterDiagnostics.peer_problems(rows)
         if problems > 0:
             return ("1 peer unreachable · check its key or host" if problems == 1
@@ -1371,9 +1373,13 @@ class PeerFooterDiagnostics(unittest.TestCase):
         # so sessions may be missing. It must reach the same footer the user
         # reads, not just the `status --json` payload.
         self.assertEqual(self.footer_hint([], [], orca_skipped=1),
-                         "1 Orca session unreadable · check the state DB")
+                         "1 Orca record skipped · check the state DB")
         self.assertEqual(self.footer_hint([], [], orca_skipped=3),
-                         "3 Orca sessions unreadable · check the state DB")
+                         "3 Orca records skipped · check the state DB")
+
+    def test_orca_read_failure_reason_is_visible_in_the_footer(self):
+        self.assertEqual(self.footer_hint([], [], orca_reason="state DB schema missing"),
+                         "Orca read degraded: state DB schema missing")
 
     def test_clean_orca_snapshot_adds_no_footer_warning(self):
         self.assertEqual(self.footer_hint([], [], orca_skipped=0),

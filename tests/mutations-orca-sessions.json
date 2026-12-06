@@ -16,8 +16,8 @@
   {
     "name": "Orca sidecars are validated before the read",
     "file": "agent_ctl.py",
-    "find": "        if not _orca_sidecars_trusted(dir_fd, db_name, root_real, own, trusted_uids):\n            return False, []\n",
-    "replace": "        if False:\n            return False, []\n",
+    "find": "        if not _orca_sidecars_trusted(dir_fd, db_name, root_real, own, trusted_uids):\n            _orca_set_read_degraded(\"state DB sidecar refused\")\n            return False, []\n",
+    "replace": "        if False:\n            _orca_set_read_degraded(\"state DB sidecar refused\")\n            return False, []\n",
     "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_group_writable_sidecar_with_live_rows_is_refused"
   },
   {
@@ -128,22 +128,22 @@
   {
     "name": "skipped record count is carried, not zeroed",
     "file": "agent_ctl.py",
-    "find": "        _ORCA_DB_SKIPPED = skipped_records\n",
-    "replace": "        _ORCA_DB_SKIPPED = 0\n",
+    "find": "            except Exception:\n                continue\n\n        _ORCA_DB_SKIPPED = skipped_records + max(0, len(candidates) - len(cards))\n",
+    "replace": "            except Exception:\n                continue\n\n        _ORCA_DB_SKIPPED = 0\n",
     "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_malformed_record_is_counted_as_degraded_not_silently_dropped"
   },
   {
     "name": "folder dedupe normally requires a matching pid",
     "file": "agent_ctl.py",
-    "find": "                    if term_pid in card_pids:\n                        continue\n",
-    "replace": "                    if True:\n                        continue\n",
+    "find": "                if term_pid is not None and card_pids and term_pid in card_pids:\n                    continue\n",
+    "replace": "                if term_pid is not None:\n                    continue\n",
     "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_two_agents_in_the_same_folder_keep_their_own_cards"
   },
   {
     "name": "prefix fallback only when neither side has a pid",
     "file": "agent_ctl.py",
-    "find": "                elif not card_pids:\n                    continue\n",
-    "replace": "                elif False:\n                    continue\n",
+    "find": "                if term_pid is None and not card_pids:\n                    continue\n",
+    "replace": "                if False:\n                    continue\n",
     "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_folder_workspace_prefix_dedupes_when_neither_side_has_a_pid"
   },
   {
@@ -165,6 +165,62 @@
     "file": "Panel.qml",
     "find": "    if (orcaSkipped > 0) {\n",
     "replace": "    if (False) {\n",
-    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_footer_reads_orca_skipped_records"
+    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_footer_reads_orca_skipped_records_and_reason"
+  },
+  {
+    "name": "waiting cards carry waiting_kind for the badge",
+    "file": "agent_ctl.py",
+    "find": "                    \"waiting_kind\": waiting_kind,\n",
+    "replace": "                    \"waiting_kind\": None,\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_running_approval_question_error_completed_and_open_is_not_waiting"
+  },
+  {
+    "name": "approval badge is APPROVAL, not PROMPT",
+    "file": "Model.js",
+    "find": "    return String(waitingKind || \"\").toLowerCase() === \"approval\" ? \"APPROVAL\" : \"PROMPT\"\n",
+    "replace": "    return \"PROMPT\"\n",
+    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_passes_waiting_kind_to_the_badge"
+  },
+  {
+    "name": "a failed read records a reason",
+    "file": "agent_ctl.py",
+    "find": "            _orca_set_read_degraded(\"state DB schema missing\")\n",
+    "replace": "            _orca_set_read_degraded(\"\")\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_missing_schema_reports_a_read_reason"
+  },
+  {
+    "name": "record_json is bounded before json_extract",
+    "file": "agent_ctl.py",
+    "find": "                (ORCA_MAX_PROMPT_BYTES, ORCA_MAX_RECORD_BYTES, cutoff_ms, ORCA_MAX_CANDIDATES),\n",
+    "replace": "                (ORCA_MAX_PROMPT_BYTES, 10 ** 12, cutoff_ms, ORCA_MAX_CANDIDATES),\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_oversized_record_is_skipped_before_extraction"
+  },
+  {
+    "name": "non-text prompts are never serialised",
+    "file": "agent_ctl.py",
+    "find": "                \"  CASE json_type(record_json, '$.lastTurn.prompt') \"\n",
+    "replace": "                \"  CASE 'text' \"\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_non_text_prompt_is_never_serialised"
+  },
+  {
+    "name": "a known pid with an unknown DB pid is not suppressed",
+    "file": "agent_ctl.py",
+    "find": "                if term_pid is not None and card_pids and term_pid in card_pids:\n                    continue\n",
+    "replace": "                if term_pid is not None:\n                    continue\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_known_terminal_pid_with_unknown_db_pid_is_not_suppressed"
+  },
+  {
+    "name": "card cap overflow is counted as skipped records",
+    "file": "agent_ctl.py",
+    "find": "            except Exception:\n                continue\n\n        _ORCA_DB_SKIPPED = skipped_records + max(0, len(candidates) - len(cards))\n",
+    "replace": "            except Exception:\n                continue\n\n        _ORCA_DB_SKIPPED = skipped_records\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_card_cap_overflow_is_counted"
+  },
+  {
+    "name": "panel footer surfaces the read failure reason",
+    "file": "Panel.qml",
+    "find": "    if (orcaReason) return \"Orca read degraded: \" + orcaReason\n",
+    "replace": "    if (False) return \"Orca read degraded: \" + orcaReason\n",
+    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_footer_reads_orca_skipped_records_and_reason"
   }
 ]

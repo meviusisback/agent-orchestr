@@ -15,6 +15,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -239,13 +240,18 @@ class TestOrcaStateMapping(OrcaReaderCase):
         self.assertEqual(by_id["orca:session:s-running"]["status"], "working")
         self.assertEqual(by_id["orca:session:s-approval"]["status"], "waiting")
         self.assertFalse(by_id["orca:session:s-approval"]["has_question"])
+        self.assertEqual(by_id["orca:session:s-approval"]["waiting_kind"], "approval")
+        self.assertEqual(by_id["orca:session:s-approval"]["detail"], "Waiting for approval")
         self.assertEqual(by_id["orca:session:s-question"]["status"], "waiting")
         self.assertTrue(by_id["orca:session:s-question"]["has_question"])
+        self.assertEqual(by_id["orca:session:s-question"]["waiting_kind"], "question")
+        self.assertEqual(by_id["orca:session:s-question"]["detail"], "Waiting for input")
         self.assertEqual(by_id["orca:session:s-failure"]["status"], "error")
         self.assertEqual(by_id["orca:session:s-cancel"]["status"], "error")
         self.assertEqual(by_id["orca:session:s-done"]["status"], "completed")
         self.assertEqual(by_id["orca:session:s-open"]["status"], "idle")
         self.assertFalse(by_id["orca:session:s-open"]["has_question"])
+        self.assertIsNone(by_id["orca:session:s-open"]["waiting_kind"])
 
         for card in cards:
             self.assertFalse(card["can_focus"])
@@ -352,15 +358,10 @@ class TestOrcaStateMapping(OrcaReaderCase):
         self.assertLessEqual(len(live["title"]), ac.MAX_PROMPT_CHARS)
 
     def test_large_last_prompt_does_not_drop_the_session(self):
-        """Class 10: a pasted prompt over the old 4 MiB substr cap must survive.
-
-        The old reader selected a 4 MiB substr of record_json and dropped the
-        session when the truncated JSON failed to parse. Projecting the fields
-        with json_extract keeps the card and caps only the prompt text.
-        """
+        """A large-but-bounded prompt still produces a card and is capped."""
         conn = _create_orca_db(self.db_path)
         now_ms = int(self.now * 1000) - 5000
-        big_prompt = "pasted " + ("x" * (4 * 1024 * 1024 + 200))
+        big_prompt = "pasted " + ("x" * (1024 * 1024))
         conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
                      ("s-big", _record("s-big", updated_ms=now_ms, last_state="settled",
                                        outcome="success", prompt=big_prompt)))
@@ -401,7 +402,93 @@ class TestOrcaStateMapping(OrcaReaderCase):
         self.assertTrue(ok)
         self.assertEqual(ac._ORCA_DB_SKIPPED, 0)
 
-    def test_snapshot_carries_the_orca_skipped_count(self):
+    def test_oversized_record_is_skipped_before_extraction(self):
+        """The whole-record bound must be applied BEFORE json_extract.
+
+        A huge pasted lastTurn.prompt is a stall path if SQLite materialises it
+        first. With the bound in the WHERE it is excluded and counted, and a
+        reduced budget still completes.
+        """
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-normal", _record("s-normal", updated_ms=now_ms)))
+        _chat_state(conn, "s-normal")
+        huge = "x" * (ac.ORCA_MAX_RECORD_BYTES + 1024)
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-oversized", _record("s-oversized", updated_ms=now_ms,
+                                             last_state="settled", outcome="success",
+                                             prompt=huge)))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_seconds = ac.ORCA_QUERY_SECONDS
+        ac.ORCA_QUERY_SECONDS = 1.0
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "ORCA_QUERY_SECONDS", old_seconds)
+        start = time.monotonic()
+        ok, cards = self.read()
+        elapsed = time.monotonic() - start
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-normal"])
+        self.assertGreaterEqual(ac._ORCA_DB_SKIPPED, 1)
+        self.assertLess(elapsed, 2.0, "oversized record was not excluded before extraction")
+
+    def test_non_text_prompt_is_never_serialised(self):
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        record = json.loads(_record("s-array", updated_ms=now_ms,
+                                    last_state="settled", outcome="success"))
+        record["lastTurn"]["prompt"] = ["x" * 4000, {"nested": "y" * 4000}]
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-array", json.dumps(record)))
+        _chat_state(conn, "s-array")
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-array"])
+        self.assertNotIn("xxxx", cards[0]["title"])
+        self.assertEqual(ac._ORCA_DB_SKIPPED, 0)
+
+    def test_card_cap_overflow_is_counted(self):
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        total = ac.ORCA_MAX_CARDS + 3
+        for i in range(total):
+            sid = f"s-cap-{i:02d}"
+            conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                         (sid, _record(sid, updated_ms=now_ms)))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual(len(cards), ac.ORCA_MAX_CARDS)
+        self.assertGreaterEqual(ac._ORCA_DB_SKIPPED, total - ac.ORCA_MAX_CARDS)
+
+    def test_snapshot_carries_the_orca_skipped_count_and_read_reason(self):
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_reason = ac._ORCA_READ_DEGRADED
+        ac._ORCA_DB_SKIPPED = 3
+        ac._ORCA_READ_DEGRADED = "state DB schema missing"
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "_ORCA_READ_DEGRADED", old_reason)
+        with mock.patch.object(ac, "get_herdr_server_pids", return_value=[]), \
+             mock.patch.object(ac, "herdr_session_sockets", return_value=[]), \
+             mock.patch.object(ac, "herdr_core_sockets", return_value=[]), \
+             mock.patch.object(ac, "herdr_machine_list", return_value=[]), \
+             mock.patch.object(ac, "scan_orca_agents", return_value=[]), \
+             mock.patch.object(ac, "scan_standalone_agents", return_value=[]), \
+             mock.patch.object(ac, "_collect_peer_cards", return_value=([], [])), \
+             mock.patch.object(ac, "read_hermes_registry", return_value=[]), \
+             mock.patch.object(ac, "query_orca_terminals", return_value=[]):
+            data = ac.fetch_all_agents()
+        self.assertEqual(data["orca_skipped_records"], 3)
+        self.assertEqual(data["orca_read_degraded"], "state DB schema missing")
         old = ac._ORCA_DB_SKIPPED
         ac._ORCA_DB_SKIPPED = 3
         self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old)
@@ -427,6 +514,19 @@ class TestOrcaReaderConfinement(OrcaReaderCase):
         self.assertFalse(ok)
         self.assertEqual(cards, [])
         self.assertEqual(err.getvalue(), "")
+        self.assertEqual(ac._ORCA_READ_DEGRADED, "")
+
+    def test_missing_schema_reports_a_read_reason(self):
+        conn = _create_orca_db(self.db_path)
+        conn.execute("DROP TABLE journal_chat_state")
+        conn.commit()
+        conn.close()
+        old = ac._ORCA_READ_DEGRADED
+        self.addCleanup(setattr, ac, "_ORCA_READ_DEGRADED", old)
+        ok, cards = self.read()
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+        self.assertEqual(ac._ORCA_READ_DEGRADED, "state DB schema missing")
 
     def test_corrupt_db_is_silent_and_never_echoes_content(self):
         secret = "sk-ant-api03-secretvalue1234567890abcdef"
@@ -450,6 +550,7 @@ class TestOrcaReaderConfinement(OrcaReaderCase):
         ok, cards = ac.read_orca_sessions(db_path=link, now=self.now, trust_root=self.base)
         self.assertFalse(ok)
         self.assertEqual(cards, [])
+        self.assertEqual(ac._ORCA_READ_DEGRADED, "state DB refused")
 
     def test_fifo_db_is_refused_without_wedging(self):
         fifo = os.path.join(self.base, "fifo.db")
@@ -724,6 +825,28 @@ class TestOrcaMergeAndAncestorGuard(OrcaReaderCase):
                          ["orca:session:s-folder-a", "orca:term:h-b"])
         self.assertFalse(any(r["pane_id"] == "orca:term:h-a" for r in rows), rows)
 
+    def test_known_terminal_pid_with_unknown_db_pid_is_not_suppressed(self):
+        """A pid known on ONE side cannot prove same session.
+
+        Suppressing here would let a real agent disappear behind a pid-less DB
+        card. Keep both: a visible duplicate is safer than a missing agent.
+        """
+        folder_id = "folder:1743ecbf-48b5-47a6-aee8-e875238d95d0"
+        conn = _create_orca_db(self.db_path)
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-unknown", _record(
+                         "s-unknown", workspace=folder_id, workspace_kind="folder",
+                         owner_pid=None,
+                         updated_ms=int(self.now * 1000) - 5000)))
+        _chat_state(conn, "s-unknown", workspace_id=folder_id)
+        conn.commit()
+        conn.close()
+
+        term = self._folder_term("h-known", folder_id, pid=4242)
+        rows = self._scan_folder([term])
+        self.assertEqual([r["pane_id"] for r in rows],
+                         ["orca:session:s-unknown", "orca:term:h-known"])
+
     def test_folder_uses_last_run_placement_pid_when_owner_is_absent(self):
         """`lastRunPlacement.agent.pid` is the fallback 1:1 key for a released lease."""
         folder_id = "folder:1743ecbf-48b5-47a6-aee8-e875238d95d0"
@@ -900,13 +1023,45 @@ class TestOrcaProcessClassification(unittest.TestCase):
 
 
 class TestOrcaPanelWiring(unittest.TestCase):
-    def test_panel_footer_reads_orca_skipped_records(self):
+    def test_panel_footer_reads_orca_skipped_records_and_reason(self):
         with open(os.path.join(ROOT, "Panel.qml"), encoding="utf-8") as f:
             qml = f.read()
         self.assertIn("orca_skipped_records", qml)
+        self.assertIn("orca_read_degraded", qml)
         self.assertIn("orcaSkipped > 0", qml)
-        self.assertIn("Orca session unreadable", qml)
-        self.assertIn("Orca sessions unreadable", qml)
+        self.assertIn("Orca record skipped", qml)
+        self.assertIn("Orca records skipped", qml)
+        self.assertIn('if (orcaReason) return "Orca read degraded: "', qml)
+
+    @staticmethod
+    def _badge(status, waiting_kind=None):
+        """Mirror of Model.js statusBadgeText()."""
+        s = str(status or "").lower()
+        if s in ("completed", "done"):
+            return "DONE ✓"
+        if s == "working":
+            return "ACTIVE"
+        if s == "waiting":
+            return "APPROVAL" if str(waiting_kind or "").lower() == "approval" else "PROMPT"
+        if s == "error":
+            return "ERROR"
+        if s == "unknown":
+            return "UNKNOWN"
+        return "IDLE"
+
+    def test_approval_badge_is_not_the_question_affordance(self):
+        self.assertEqual(self._badge("waiting", "approval"), "APPROVAL")
+        self.assertEqual(self._badge("waiting", "question"), "PROMPT")
+        self.assertEqual(self._badge("waiting", None), "PROMPT")
+
+    def test_panel_passes_waiting_kind_to_the_badge(self):
+        with open(os.path.join(ROOT, "Panel.qml"), encoding="utf-8") as f:
+            qml = f.read()
+        with open(os.path.join(ROOT, "Model.js"), encoding="utf-8") as f:
+            model = f.read()
+        self.assertIn("Model.statusBadgeText(modelData.status, modelData.waiting_kind)", qml)
+        self.assertIn("function statusBadgeText(status, waitingKind)", model)
+        self.assertIn('=== "approval" ? "APPROVAL" : "PROMPT"', model)
 
 
 if __name__ == "__main__":
