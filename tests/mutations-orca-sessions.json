@@ -406,6 +406,13 @@
     "test": "tests.test_peer_sources.RedactionShapes.test_identifier_shaped_text_is_not_redacted"
   },
   {
+    "name": "Orca terminal pi title stays distinct from omp",
+    "file": "agent_ctl.py",
+    "find": "    \"pi\": \"pi\",\n",
+    "replace": "    \"pi\": \"omp\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_pi_terminal_card_is_pi_not_omp"
+  },
+  {
     "name": "Orca provider pi stays distinct from omp",
     "file": "agent_ctl.py",
     "find": "    if raw == \"opencode2\":\n        raw = \"opencode\"\n",

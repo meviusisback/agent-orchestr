@@ -3749,13 +3749,17 @@ def _orca_cli_exec_env() -> Dict[str, str]:
     """Explicit child environment with a fixed absolute PATH.
 
     Copying the rest preserves what the runtime legitimately needs (HOME,
-    XDG_RUNTIME_DIR, display/session values); the PATH override plus dropping
-    shell startup hooks is what stops the caller's PATH from choosing the
-    interpreter of a validated script.
+    XDG_RUNTIME_DIR, display/session values). Dropping PATH plus the loader,
+    interpreter and shell startup hooks is what stops the caller's environment
+    from choosing what a validated binary loads or runs.
     """
     env = dict(os.environ)
     env["PATH"] = ORCA_CLI_SAFE_PATH
-    for name in ("BASH_ENV", "ENV", "CDPATH"):
+    for name in (
+        "BASH_ENV", "ENV", "CDPATH",
+        "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH",
+        "PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS",
+    ):
         env.pop(name, None)
     return env
 
@@ -3829,7 +3833,9 @@ _ORCA_CLI_REFUSAL = ""
 _ORCA_AGENT_ALIASES = {
     "hermes": "hermes",
     "omp": "omp",
-    "pi": "omp",
+    # Orca's terminal-title detection names Pi separately; keep it distinct from
+    # OMP so a `pi` terminal and a `pi` DB record cannot disagree in the roster.
+    "pi": "pi",
     "claude": "claude",
     "codex": "codex",
     "opencode": "opencode",
@@ -5079,7 +5085,7 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
                 "origin": "orca",
                 "origin_label": "Orca Terminal",
                 "agent": agent_type,
-                "agent_display": agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize(),
+                "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
                 "status": effective_status,
                 "title": effective_title,
                 "detail": detail_display,
@@ -7038,7 +7044,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                             "origin": "orca",
                             "origin_label": "Orca Session",
                             "agent": agent_type,
-                            "agent_display": agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize(),
+                            "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
                             "status": "working" if info.get("state") in ("R", "D") else "idle",
                             "title": (f"{agent_type.upper()} session in {repo_name}"
                                       if repo_name else f"{agent_type.upper()} session"),
@@ -7168,7 +7174,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                         "origin": "t3",
                         "origin_label": "T3 Code",
                         "agent": agent_type,
-                        "agent_display": agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize(),
+                        "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
                         "status": effective_status,
                         "title": effective_title,
                         "detail": detail_display,
@@ -7197,7 +7203,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                     "origin": "terminal",
                     "origin_label": f"Terminal ({term_name.capitalize()})",
                     "agent": agent_type,
-                    "agent_display": agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize(),
+                    "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
                     "status": effective_status,
                     "title": effective_title,
                     "detail": detail_display,
@@ -7488,7 +7494,7 @@ def fetch_all_agents() -> Dict[str, Any]:
                 if remote_machine
                 else ("Herdr (Desktop)" if is_hermes_desktop else "Herdr")
             )
-            display_name = "Hermes Desktop" if is_hermes_desktop else (agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize())
+            display_name = "Hermes Desktop" if is_hermes_desktop else (agent_type.upper() if agent_type == "omp" else agent_type.capitalize())
 
             if status == "working":
                 working_count += 1
@@ -7635,7 +7641,7 @@ def fetch_all_agents() -> Dict[str, Any]:
 
                 origin = "herdr_desktop" if is_hermes_desktop else "herdr"
                 origin_label = "Herdr (Desktop)" if is_hermes_desktop else "Herdr"
-                display_name = "Hermes Desktop" if is_hermes_desktop else (agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize())
+                display_name = "Hermes Desktop" if is_hermes_desktop else (agent_type.upper() if agent_type == "omp" else agent_type.capitalize())
 
                 if status == "working":
                     working_count += 1

@@ -1001,6 +1001,21 @@ class TestOrcaMergeAndAncestorGuard(OrcaReaderCase):
         self.assertFalse(rows[1]["can_focus"])
         self.assertFalse(rows[1]["can_control"])
 
+    def test_pi_terminal_card_is_pi_not_omp(self):
+        term = {
+            "handle": "h-pi", "connected": True, "title": "Pi",
+            "worktreePath": "/home/alberto/repo/pi-project", "branch": "main",
+            "lastOutputAt": 1,
+        }
+        with mock.patch.object(ac, "read_orca_sessions", return_value=(False, [])), \
+             mock.patch.object(ac, "query_orca_terminals", return_value=[term]), \
+             mock.patch.object(ac, "find_latest_session_for_cwd", return_value=None):
+            rows = ac.scan_orca_agents(set())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["agent"], "pi")
+        self.assertEqual(rows[0]["agent_display"], "Pi")
+        self.assertNotEqual(rows[0]["agent_display"], "OMP")
+
     def test_folder_workspace_prefix_dedupes_when_neither_side_has_a_pid(self):
         """A `folder:<uuid>` record has no path half; the id PREFIX must join.
 
@@ -1262,6 +1277,10 @@ class TestOrcaProcessClassification(unittest.TestCase):
         self.assertEqual(ac._orca_terminal_pid({"process": {"pid": 7}}), 7)
         self.assertIsNone(ac._orca_terminal_pid({}))
         self.assertIsNone(ac._orca_terminal_pid({"pid": "5"}))
+
+    def test_pi_terminal_title_classifies_as_pi(self):
+        self.assertEqual(ac.classify_orca_terminal({"title": "Pi"}), "pi")
+        self.assertNotEqual(ac.classify_orca_terminal({"title": "Pi"}), "omp")
 
 
 class TestOrcaReaderSqlGuards(unittest.TestCase):

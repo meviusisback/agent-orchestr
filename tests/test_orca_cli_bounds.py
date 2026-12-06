@@ -585,13 +585,30 @@ class OrcaCliTrustCase(unittest.TestCase):
         os.chmod(script, 0o755)
 
         caller_path = hostile_bin + os.pathsep + (os.environ.get("PATH") or "")
-        with mock.patch.dict(os.environ, {"PATH": caller_path}, clear=False):
+        tainted = {
+            "PATH": caller_path,
+            "LD_PRELOAD": "/tmp/orca-test-preload.so",
+            "LD_AUDIT": "/tmp/orca-test-audit.so",
+            "LD_LIBRARY_PATH": "/tmp/orca-test-lib",
+            "PYTHONPATH": "/tmp/orca-test-python",
+            "PYTHONHOME": "/tmp/orca-test-home",
+            "NODE_OPTIONS": "--require=/tmp/orca-test-node.js",
+            "BASH_ENV": "/tmp/orca-test-bash-env",
+            "ENV": "/tmp/orca-test-env",
+            "CDPATH": "/tmp/orca-test-cdpath",
+        }
+        with mock.patch.dict(os.environ, tainted, clear=False):
             os.environ.pop(ac.ORCA_CLI_ENV, None)
             ac.ORCA_CLI = script
             with mock.patch.object(ac.subprocess, "Popen", wraps=subprocess.Popen) as popen:
                 self.assertEqual(ac.query_orca_terminals(timeout=4.0), [])
             child_env = popen.call_args.kwargs.get("env") or {}
             self.assertEqual(child_env.get("PATH"), ac.ORCA_CLI_SAFE_PATH)
+            for name in tainted:
+                if name == "PATH":
+                    continue
+                self.assertNotIn(name, child_env,
+                                 f"{name} leaked into the CLI child environment")
         self.assertFalse(os.path.exists(hostile_marker),
                          "a hostile bash earlier on the caller PATH was executed")
 

@@ -290,6 +290,13 @@
     "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_foreign_owned_binary_is_refused"
   },
   {
+    "name": "CLI child drops loader and interpreter variables",
+    "file": "agent_ctl.py",
+    "find": "        \"BASH_ENV\", \"ENV\", \"CDPATH\",\n        \"LD_PRELOAD\", \"LD_AUDIT\", \"LD_LIBRARY_PATH\",\n        \"PYTHONPATH\", \"PYTHONHOME\", \"NODE_OPTIONS\",\n",
+    "replace": "        \"BASH_ENV\", \"ENV\", \"CDPATH\",\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_script_with_env_shebang_uses_the_fixed_path"
+  },
+  {
     "name": "CLI child receives the fixed PATH",
     "file": "agent_ctl.py",
     "find": "            env=_orca_cli_exec_env(),\n",
