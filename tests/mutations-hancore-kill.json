@@ -14,11 +14,11 @@
     "test": "tests.test_kill_target_identity.StaleIdentityRefusals.test_reused_pid_with_a_different_start_time_is_refused"
   },
   {
-    "name": "ambiguous resolution is refused",
+    "name": "defensive duplicate-candidate refusal",
     "file": "agent_ctl.py",
     "find": "    if len(candidates) != 1:\n        return [], {\"code\": \"ambiguous-identity\",\n",
     "replace": "    if False:\n        return [], {\"code\": \"ambiguous-identity\",\n",
-    "test": "tests.test_kill_target_identity.AmbiguousResolution.test_two_candidates_matching_the_record_refuse"
+    "test": "tests.test_kill_target_identity.AmbiguousResolution.test_defensive_duplicate_candidate_branch_refuses"
   },
   {
     "name": "Stop never walks the terminal GUI",
@@ -30,8 +30,29 @@
   {
     "name": "children come only from the verified pid's tree",
     "file": "agent_ctl.py",
-    "find": "        # Kill the verified process and only its own children. This is a ppid\n        # walk rooted at the identified pid, never a name/class match.\n        tree = process_tree_pids(root_pid)\n",
-    "replace": "        tree = [root_pid]\n",
+    "find": "        tree = process_tree_identities(root_pid, identity.get(\"starttime\"))\n",
+    "replace": "        tree = [{\"pid\": root_pid, \"starttime\": identity.get(\"starttime\")}]\n",
     "test": "tests.test_kill_target_identity.ChildrenOfVerifiedPid.test_children_are_stopped_and_nothing_outside_the_tree"
+  },
+  {
+    "name": "window close requires the recorded terminal pid",
+    "file": "agent_ctl.py",
+    "find": "    if client.get(\"pid\") != terminal_pid:\n        return False\n",
+    "replace": "    if False:\n        return False\n",
+    "test": "tests.test_kill_target_identity.StaleWindowAddress.test_address_reused_by_a_different_window_is_not_closed"
+  },
+  {
+    "name": "window close requires the recorded terminal start time",
+    "file": "agent_ctl.py",
+    "find": "    return _proc_starttime(terminal_pid) == terminal_starttime\n",
+    "replace": "    return True\n",
+    "test": "tests.test_kill_target_identity.StaleWindowAddress.test_reused_terminal_pid_start_time_is_not_closed"
+  },
+  {
+    "name": "a reused child pid is re-checked before signalling",
+    "file": "agent_ctl.py",
+    "find": "        if _proc_starttime(pid) != starttime:\n            skipped.append(pid)\n            continue\n",
+    "replace": "        if False:\n            skipped.append(pid)\n            continue\n",
+    "test": "tests.test_kill_target_identity.ChildrenOfVerifiedPid.test_reused_child_pid_is_not_signalled"
   }
 ]

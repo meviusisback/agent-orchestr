@@ -5879,7 +5879,8 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                 terminal_pid = matched_client.get("pid")
                 terminal_starttime = (_proc_starttime(terminal_pid)
                                       if isinstance(terminal_pid, int) and terminal_pid > 1 else None)
-                pane_id = encode_terminal_session_id(pid, agent_starttime, window_addr)
+                pane_id = encode_terminal_session_id(pid, agent_starttime, window_addr,
+                                                     terminal_pid, terminal_starttime)
                 # A hook-reported Claude status is authoritative: it comes from
                 # the session itself, so it wins over transcript inference and
                 # over the process-state guess further down.
@@ -6769,9 +6770,18 @@ def focus_pane(target_id: str) -> Dict[str, Any]:
         if not identity:
             return {"ok": False, "error": "Malformed session identity"}
         addr = identity.get("window_address") or ""
+        target_pid = identity.get("pid")
+        try:
+            ancestors = get_process_ancestors(target_pid)
+            anc_pids = [target_pid] + [a["pid"] for a in ancestors]
+        except Exception:
+            anc_pids = []
         if addr:
             target_win = next((c for c in clients if c.get("address") == addr), None)
-            if target_win:
+            # An address alone is not an identity: require the recorded
+            # terminal pid + start time, then fall back to ancestry.
+            if target_win and _terminal_identity_matches(
+                    target_win, identity.get("terminal_pid"), identity.get("terminal_starttime")):
                 focus_hypr_window(target_win)
                 return {
                     "ok": True,
@@ -6779,11 +6789,8 @@ def focus_pane(target_id: str) -> Dict[str, Any]:
                     "focused_window": target_win.get("title", ""),
                     "workspace": target_win.get("workspace", {}).get("id"),
                 }
-        target_pid = identity.get("pid")
         try:
-            ancestors = get_process_ancestors(target_pid)
-            anc_pids = [target_pid] + [a["pid"] for a in ancestors]
-            standalone_win = match_hypr_client_for_terminal(anc_pids, "", "")
+            standalone_win = match_hypr_client_for_terminal(anc_pids, "", "") if anc_pids else None
             if standalone_win:
                 focus_hypr_window(standalone_win)
                 return {
@@ -6905,11 +6912,16 @@ def close_hypr_window(addr: str, env: Optional[Dict[str, str]] = None) -> bool:
 TERMINAL_SESSION_PREFIX = "terminal:session:"
 
 
-def encode_terminal_session_id(pid: int, starttime: Optional[int], window_address: str = "") -> str:
+def encode_terminal_session_id(pid: int, starttime: Optional[int], window_address: str = "",
+                               terminal_pid: Optional[int] = None,
+                               terminal_starttime: Optional[int] = None) -> str:
     """The card's Stop identity: the agent process itself, not its GUI parent.
 
-    `starttime` is /proc/<pid>/stat field 22 in clock ticks since boot. A card
-    that has not captured one still gets a well-formed id carrying 0, which the
+    `starttime` is /proc/<pid>/stat field 22 in clock ticks since boot. When
+    the terminal window's own identity is known it is carried too, so the
+    close/focus path can prove the window still belongs to this session
+    instead of trusting a reusable Hyprland address. A card that has not
+    captured a start time still gets a well-formed id carrying 0, which the
     resolver refuses rather than guessing.
     """
     try:
@@ -6921,26 +6933,68 @@ def encode_terminal_session_id(pid: int, starttime: Optional[int], window_addres
     except (TypeError, ValueError):
         start_part = 0
     addr = window_address if isinstance(window_address, str) else ""
+    if isinstance(terminal_pid, int) and terminal_pid > 1 \
+            and isinstance(terminal_starttime, int) and terminal_starttime > 0:
+        return (f"{TERMINAL_SESSION_PREFIX}{pid_part}:{start_part}:"
+                f"{terminal_pid}:{terminal_starttime}:{addr}")
     return f"{TERMINAL_SESSION_PREFIX}{pid_part}:{start_part}:{addr}"
 
 
 def parse_terminal_session_id(target_id: str) -> Optional[Dict[str, Any]]:
-    """Parse `terminal:session:<pid>:<starttime>[:<window_address>]`."""
+    """Parse both session identity forms.
+
+    Current:  `terminal:session:<pid>:<start>:<tpid>:<tstart>:<window>`
+    Legacy:   `terminal:session:<pid>:<start>[:<window>]`
+
+    The terminal pid/start pair is optional only for ids minted before the
+    window identity was carried; when absent the close/focus path refuses to
+    trust the address alone.
+    """
     if not isinstance(target_id, str) or not target_id.startswith(TERMINAL_SESSION_PREFIX):
         return None
     rest = target_id[len(TERMINAL_SESSION_PREFIX):]
-    parts = rest.split(":", 2)
-    if len(parts) < 2:
+    parts = rest.split(":")
+    if len(parts) not in (2, 3, 5):
         return None
     try:
         pid = int(parts[0])
         starttime = int(parts[1])
     except (TypeError, ValueError):
         return None
-    window_address = parts[2] if len(parts) > 2 else ""
+    terminal_pid = 0
+    terminal_starttime = 0
+    if len(parts) == 5:
+        try:
+            terminal_pid = int(parts[2])
+            terminal_starttime = int(parts[3])
+        except (TypeError, ValueError):
+            return None
+        window_address = parts[4]
+    else:
+        window_address = parts[2] if len(parts) == 3 else ""
     if window_address and not re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", window_address):
         return None
-    return {"pid": pid, "starttime": starttime, "window_address": window_address}
+    return {"pid": pid, "starttime": starttime, "window_address": window_address,
+            "terminal_pid": terminal_pid, "terminal_starttime": terminal_starttime}
+
+
+def _terminal_identity_matches(client: Optional[Dict[str, Any]],
+                               terminal_pid: Any, terminal_starttime: Any) -> bool:
+    """True when a live client is still the window the session was found in.
+
+    An address is reusable, so it is never enough on its own. The recorded
+    terminal pid must still be the client's pid AND that pid must still have
+    the recorded start time (no PID reuse).
+    """
+    if not isinstance(client, dict):
+        return False
+    if not isinstance(terminal_pid, int) or terminal_pid <= 1:
+        return False
+    if not isinstance(terminal_starttime, int) or terminal_starttime <= 0:
+        return False
+    if client.get("pid") != terminal_pid:
+        return False
+    return _proc_starttime(terminal_pid) == terminal_starttime
 
 
 def process_identity(pid: int) -> Optional[Dict[str, Any]]:
@@ -6958,10 +7012,12 @@ def process_identity(pid: int) -> Optional[Dict[str, Any]]:
 def _identity_candidates(pid: int, starttime: int) -> List[int]:
     """Live pids that exactly match the stored (pid, start time) pair.
 
-    This is a /proc scan rather than a direct `[pid]` so callers (and the
-    ambiguity refusal) can see a genuinely duplicated match instead of silently
-    accepting the first one. It never widens the search to a window, a class or
-    a terminal-GUI pid.
+    Because the pid is part of the identity, production returns exactly one
+    entry or none; the /proc scan is a re-read, not a search by name/class/
+    window. The `len(candidates) != 1` check in the resolver is therefore a
+    DEFENSIVE guard against a corrupted or inconsistent /proc read (and a test
+    seam); the ambiguity that occurs in production is the legacy
+    `terminal:addr:` case, where two agents really do share one window.
     """
     matches = []
     for entry in glob.glob("/proc/[0-9]*"):
@@ -6980,9 +7036,12 @@ def resolve_session_identity(identity: Dict[str, Any]) -> Tuple[List[int], Optio
     """Resolve a stored session identity to exactly one pid, or refuse.
 
     The refusal is structured and is the whole safety property: a missing pid,
-    a missing/zero start time, a dead process, a reused pid, a non-agent root
-    or more than one matching process all return `( [], error )`. There is no
-    fallback to "every descendant of the terminal GUI process".
+    a missing/zero start time, a dead process, a reused pid, a terminal-GUI
+    root or (defensively) an inconsistent match all return `( [], error )`.
+    There is no fallback to "every descendant of the terminal GUI process".
+    The duplicate-candidate branch is defensive: a pid plus start time names
+    one process, so production ambiguity is refused in the legacy
+    `terminal:addr:` path, where several agents can share a window.
     """
     pid = identity.get("pid") if isinstance(identity, dict) else None
     starttime = identity.get("starttime") if isinstance(identity, dict) else None
@@ -7021,12 +7080,15 @@ def resolve_session_identity(identity: Dict[str, Any]) -> Tuple[List[int], Optio
     return candidates, None
 
 
-def process_tree_pids(root_pid: int, max_depth: int = 64) -> List[int]:
-    """`root_pid` plus every descendant, walked through /proc ppid only.
+def process_tree_identities(root_pid: int, root_starttime: Optional[int] = None,
+                            max_depth: int = 64) -> List[Dict[str, Any]]:
+    """`root_pid` plus every descendant, each with its own (pid, start) identity.
 
-    No process name, class or terminal-GUI walk is involved. Zombies are left
-    out (there is nothing left to signal), and the walk is bounded so a
-    pathological tree cannot spin here.
+    The tree is walked through /proc ppid only: no process name, class or
+    terminal-GUI walk. The root keeps the CALLER's recorded start time (so a
+    recycled root is caught), while every child's start time is captured now.
+    `signal_agent_identities()` re-checks each pair immediately before the
+    signal, closing the exit-then-reuse window on children too.
     """
     if not isinstance(root_pid, int) or root_pid <= 1:
         return []
@@ -7061,7 +7123,20 @@ def process_tree_pids(root_pid: int, max_depth: int = 64) -> List[int]:
                 nxt.append(child)
         frontier = nxt
         depth += 1
-    return tree
+    identities = []
+    for pid in tree:
+        if pid == root_pid and isinstance(root_starttime, int) and root_starttime > 0:
+            starttime = root_starttime
+        else:
+            starttime = _proc_starttime(pid)
+        if starttime is not None:
+            identities.append({"pid": pid, "starttime": starttime})
+    return identities
+
+
+def process_tree_pids(root_pid: int, max_depth: int = 64) -> List[int]:
+    """Pid view of `process_tree_identities()` (kept for existing callers)."""
+    return [i["pid"] for i in process_tree_identities(root_pid, max_depth=max_depth)]
 
 
 def agent_pids_in_window(win_pid: int) -> List[int]:
@@ -7102,6 +7177,39 @@ def signal_agent_pids(pids: List[int]) -> Tuple[List[int], Optional[str]]:
     return killed, None
 
 
+def signal_agent_identities(identities: List[Dict[str, Any]]) -> Tuple[List[int], List[int], Optional[str]]:
+    """SIGTERM each (pid, start time) pair after re-reading the start time.
+
+    A child can exit between the tree walk and the signal; its pid may then be
+    reused by an unrelated process. Re-reading field 22 immediately before
+    os.kill makes that signal a no-op (the pair is added to `skipped`). Zombies
+    are skipped for the same reason.
+    """
+    killed = []
+    skipped = []
+    for ident in identities:
+        try:
+            pid = int(ident.get("pid"))
+            starttime = int(ident.get("starttime"))
+        except (TypeError, ValueError):
+            continue
+        if _proc_starttime(pid) != starttime:
+            skipped.append(pid)
+            continue
+        fields = _proc_stat_fields(pid)
+        if fields and fields[0] in (b"Z", b"X", b"x"):
+            skipped.append(pid)
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed.append(pid)
+        except ProcessLookupError:
+            skipped.append(pid)
+        except Exception as e:
+            return killed, skipped, f"Cannot signal PID {pid}: {e}"
+    return killed, skipped, None
+
+
 def kill_target(target_id: str) -> Dict[str, Any]:
     """Gracefully terminate an agent process or close a Herdr pane."""
     if not target_id:
@@ -7131,9 +7239,13 @@ def kill_target(target_id: str) -> Dict[str, Any]:
         if refusal:
             return {"ok": False, "target_id": target_id, **refusal}
         root_pid = pids[0]
-        # Close only the window this session was found in, and only when it is
-        # still the same window. A missing window is not a reason to widen the
-        # signal; the verified process tree is the target either way.
+        # Close only the window this session was found in, and only when the
+        # window still proves it is that window: Hyprland addresses are
+        # reusable, so the recorded terminal pid + start time must match too.
+        # A stale address or a missing terminal identity skips the close; it
+        # never widens or redirects the signal.
+        window_closed = False
+        window_close_skipped = None
         addr = identity.get("window_address") or ""
         if addr and re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", addr):
             target_win = next((c for c in get_hypr_clients() if c.get("address") == addr), None)
@@ -7143,15 +7255,27 @@ def kill_target(target_id: str) -> Dict[str, Any]:
                     return {"ok": False, "target_id": target_id, "code": "ambiguous-identity",
                             "error": ("Stop refused: the recorded identity is the terminal GUI "
                                       "process shared by this window")}
-                close_hypr_window(addr, env)
-        # Kill the verified process and only its own children. This is a ppid
-        # walk rooted at the identified pid, never a name/class match.
-        tree = process_tree_pids(root_pid)
-        killed, err = signal_agent_pids(tree)
+                if _terminal_identity_matches(target_win, identity.get("terminal_pid"),
+                                              identity.get("terminal_starttime")):
+                    close_hypr_window(addr, env)
+                    window_closed = True
+                else:
+                    window_close_skipped = ("recorded terminal identity does not match the "
+                                            "window at this address")
+        # Kill the verified process and only its own children. Both the root
+        # and every child carry their own (pid, start time) pair, re-checked
+        # immediately before the signal.
+        tree = process_tree_identities(root_pid, identity.get("starttime"))
+        killed, skipped, err = signal_agent_identities(tree)
         if err:
-            return {"ok": False, "error": err, "killed_pids": killed, "root_pid": root_pid}
-        return {"ok": True, "pane_id": target_id, "root_pid": root_pid,
-                "killed_pids": killed, "killed_pid": root_pid}
+            return {"ok": False, "error": err, "killed_pids": killed,
+                    "skipped_pids": skipped, "root_pid": root_pid}
+        result = {"ok": True, "pane_id": target_id, "root_pid": root_pid,
+                  "killed_pids": killed, "killed_pid": root_pid,
+                  "skipped_pids": skipped, "window_closed": window_closed}
+        if window_close_skipped:
+            result["window_close_skipped"] = window_close_skipped
+        return result
 
     # 1. Legacy standalone terminal window, addressed by Hyprland address only.
     # Kept for focus compatibility and for older cards, but a kill here is
@@ -7200,8 +7324,7 @@ def kill_target(target_id: str) -> Dict[str, Any]:
             matched_win = match_hypr_client_for_terminal(ancestor_pids, "", "")
             if matched_win and matched_win.get("address"):
                 close_hypr_window(matched_win["address"], env)
-            tree = process_tree_pids(pid)
-            killed, err = signal_agent_pids(tree)
+            killed, err = signal_agent_pids([pid])
             if err:
                 return {"ok": False, "error": err}
             return {"ok": True, "killed_pid": pid, "killed_pids": killed}

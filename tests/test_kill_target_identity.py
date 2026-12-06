@@ -113,8 +113,9 @@ class IdentityCase(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def target(self, pid, starttime, addr=""):
-        return ac.encode_terminal_session_id(pid, starttime, addr)
+    def target(self, pid, starttime, addr="", terminal_pid=TERM_PID, terminal_starttime=10):
+        return ac.encode_terminal_session_id(pid, starttime, addr,
+                                             terminal_pid, terminal_starttime)
 
 
 class TwoSessionsShareOneGui(IdentityCase):
@@ -178,6 +179,41 @@ class IdentityMatch(IdentityCase):
         self.assertNotIn(202, self.signalled)
 
 
+class StaleWindowAddress(IdentityCase):
+    def test_address_reused_by_a_different_window_is_not_closed(self):
+        # 0xaaa now belongs to another terminal (pid 600), not the recorded
+        # terminal pid 500. Stop may kill the session but must not close it.
+        self.procs.entries[600] = ("S", 1, 10, "other-term")
+        self.clients[0]["pid"] = 600
+        res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.closed, [])
+        self.assertFalse(res["window_closed"])
+        self.assertIn("terminal identity", res["window_close_skipped"])
+        self.assertEqual(set(self.signalled), {201, 301, 401})
+
+    def test_reused_terminal_pid_start_time_is_not_closed(self):
+        # Same pid, different process: the recorded terminal was recycled.
+        self.procs.entries[TERM_PID] = ("S", 1, 999, "ghostty")
+        res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.closed, [])
+        self.assertFalse(res["window_closed"])
+
+    def test_focus_does_not_use_a_reused_address(self):
+        self.procs.entries[600] = ("S", 1, 10, "other-term")
+        self.clients[0]["pid"] = 600
+        focused = []
+        with mock.patch.object(ac, "focus_hypr_window",
+                               lambda win: focused.append(win.get("address"))), \
+             mock.patch.object(ac, "get_process_ancestors",
+                               return_value=[self.procs.info(TERM_PID)]), \
+             mock.patch.object(ac, "match_hypr_client_for_terminal", return_value=None):
+            res = ac.focus_pane(self.target(201, 111, "0xaaa"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(focused, [])
+
+
 class ChildrenOfVerifiedPid(IdentityCase):
     def test_children_are_stopped_and_nothing_outside_the_tree(self):
         res = ac.kill_target(self.target(201, 111, "0xaaa"))
@@ -187,9 +223,35 @@ class ChildrenOfVerifiedPid(IdentityCase):
         self.assertNotIn(TERM_PID, self.signalled)
         self.assertNotIn(202, self.signalled)
 
+    def test_reused_child_pid_is_not_signalled(self):
+        # 301 exits after the tree walk; its pid is reused by a new process.
+        # The per-child start-time re-check must turn that signal into a no-op.
+        def table_start(pid):
+            fields = self.procs.stat_fields(pid)
+            return int(fields[19]) if fields else None
+
+        calls = {}
+
+        def flaky_start(pid):
+            calls[pid] = calls.get(pid, 0) + 1
+            if int(pid) == 301 and calls[pid] >= 2:
+                return 999
+            return table_start(pid)
+
+        with mock.patch.object(ac, "_proc_starttime", side_effect=flaky_start):
+            res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn(301, self.signalled)
+        self.assertNotIn(999, self.signalled)
+        self.assertEqual(res["skipped_pids"], [301])
+        self.assertEqual(set(res["killed_pids"]), {201, 401})
+
 
 class AmbiguousResolution(IdentityCase):
-    def test_two_candidates_matching_the_record_refuse(self):
+    def test_defensive_duplicate_candidate_branch_refuses(self):
+        # A pid + start time names exactly one process, so this branch cannot
+        # fire on a healthy /proc. It is a defence against a corrupted or
+        # inconsistent read (and is exercised here through the resolver seam).
         with mock.patch.object(ac, "_identity_candidates", lambda pid, start: [pid, 202]):
             res = ac.kill_target(self.target(201, 111, "0xaaa"))
         self.assertFalse(res["ok"])
@@ -198,6 +260,8 @@ class AmbiguousResolution(IdentityCase):
         self.assertEqual(self.signalled, [])
 
     def test_legacy_window_with_two_agents_refuses(self):
+        # The ambiguity that occurs in production: two agent sessions share
+        # one terminal window, so no process identity exists to choose one.
         def fake_window_agents(win_pid):
             return [201, 202] if win_pid == TERM_PID else []
 
@@ -205,6 +269,7 @@ class AmbiguousResolution(IdentityCase):
             res = ac.kill_target("terminal:addr:0xaaa")
         self.assertFalse(res["ok"])
         self.assertEqual(res["code"], "ambiguous-target")
+        self.assertIn("share", res["error"])
         self.assertEqual(self.signalled, [])
 
     def test_identity_pointing_at_the_terminal_gui_is_refused(self):
@@ -246,7 +311,7 @@ class DiscoveredRecordCarriesIdentity(IdentityCase):
         self.assertEqual(row["window_address"], "0xaaa")
         self.assertEqual(row["terminal_pid"], TERM_PID)
         self.assertEqual(row["kill_id"], row["pane_id"])
-        self.assertEqual(row["pane_id"], "terminal:session:201:111:0xaaa")
+        self.assertEqual(row["pane_id"], "terminal:session:201:111:500:10:0xaaa")
 
 
 if __name__ == "__main__":
