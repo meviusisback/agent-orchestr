@@ -328,11 +328,19 @@ Panel {
         // look identical to a successful one.
         try {
           var res = JSON.parse(text || "{}")
-          root.killError = res.ok ? "" : String(res.error || "terminate failed")
+          // The collector's status is authoritative even if a future reply
+          // says ok:true: "skipped" / "gone" and signalled:false are not a
+          // clean stop, so the footer must not fall back to its default hint.
+          var notStopped = res.ok && (res.status === "skipped" || res.status === "gone"
+                                      || res.signalled === false)
+          root.killError = (res.ok && !notStopped)
+            ? "" : String(res.error || (notStopped ? "process was not signalled"
+                                                   : "terminate failed"))
           // The collector distinguishes signalled / skipped / gone and says
           // when it left the window open. Render that instead of implying a
           // clean stop when the selected process was not signalled.
-          root.killNotice = (res.ok && res.window_closed === false && res.window_close_skipped)
+          root.killNotice = (res.ok && !notStopped && res.window_closed === false
+                             && res.window_close_skipped)
             ? "Stopped; window left open: " + String(res.window_close_skipped)
             : ""
         } catch (e) {

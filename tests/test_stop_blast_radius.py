@@ -150,6 +150,31 @@ class SharedWindow(StopCase):
         self.assertEqual(self.closed, [])
         self.assertIn("2 agent sessions", res["window_close_skipped"])
 
+    def test_unprovable_proc_scan_does_not_fall_through_to_close(self):
+        # 202 is a real sibling. If the /proc scan needed to prove the window
+        # fails, that is "unknown", not "no siblings": closing here would kill
+        # 202's work just as surely as reading the empty list as safe.
+        with mock.patch.object(ac, "get_process_ancestors",
+                               side_effect=OSError("proc scan failed")):
+            res = ac.kill_target(self.target())
+        # The window assertions come first so this also fails on the old code
+        # for the blast radius itself (it closed the window) rather than only
+        # for a missing result field.
+        self.assertFalse(res["window_closed"], res)
+        self.assertEqual(self.closed, [])
+        self.assertEqual(res.get("window_close_skipped"),
+                         "could not prove how many agent sessions the window holds")
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["signalled"])
+        self.assertNotIn(202, self.signalled)
+
+    def test_helper_never_uses_an_empty_list_for_unknown(self):
+        self.procs.entries.pop(202)
+        self.assertEqual(ac.agent_sessions_in_window(WINDOW, TERM_PID, 10),
+                         ([201], True))
+        with mock.patch.object(ac.glob, "glob", return_value=[]):
+            self.assertIsNone(ac.agent_sessions_in_window(WINDOW, TERM_PID, 10))
+
     def test_separate_windows_of_one_gui_can_still_close_the_selected_one(self):
         self.procs.cwds[202] = "/tmp/repo-b"
         self.clients = [

@@ -7165,39 +7165,54 @@ def agent_pids_in_window(win_pid: int) -> List[int]:
 
 
 def agent_sessions_in_window(window_address: str, terminal_pid: Any,
-                             terminal_starttime: Any) -> List[int]:
-    """Top-level agent sessions the scanner maps to this exact terminal window.
+                             terminal_starttime: Any) -> Optional[Tuple[List[int], bool]]:
+    """Top-level agent sessions mapped to this exact terminal window, or None.
 
     A terminal GUI process can own several tabs or splits, so an address alone
     does not mean the window has one session. Stop may close the window only
-    when this returns exactly the selected root: anything else (another
-    session, a stale terminal identity, an unprovable mapping) means the
-    window is left open.
+    when this proves the session set: anything else (another session, a stale
+    terminal identity, an unprovable mapping) means the window is left open.
+
+    Returns `(sessions, proven)`. `None` means the proof FAILED: the terminal
+    identity could not be re-read, the /proc scan could not run, or an agent
+    under the terminal could not be mapped to a window. That is deliberately
+    distinct from `([], True)`, which means "there really are no agent
+    sessions here": an empty list must never be how this says "unknown".
 
     The mapping is the same one the card scanner uses: the agent's own
     ancestor chain is matched to a Hyprland client, and only a client whose
     address equals the recorded one counts. Nested agent processes (a
     subagent spawned by a listed session) fold into their parent and are not
-    separate sessions. A failure to prove the window returns [] — callers
-    must read that as "do not close", never as "safe to close".
+    separate sessions.
     """
     if not isinstance(window_address, str) or not window_address:
-        return []
+        return None
     if not isinstance(terminal_pid, int) or terminal_pid <= 1:
-        return []
+        return None
     if not isinstance(terminal_starttime, int) or terminal_starttime <= 0:
-        return []
+        return None
     if _proc_starttime(terminal_pid) != terminal_starttime:
-        return []
+        return None
+    try:
+        entries = glob.glob("/proc/[0-9]*")
+    except Exception:
+        return None
+    if not entries:
+        # /proc is never empty on a live host: an empty scan is a failed scan,
+        # not proof that no agent session exists.
+        return None
     sessions: List[int] = []
-    for entry in glob.glob("/proc/[0-9]*"):
+    for entry in entries:
         try:
             pid = int(os.path.basename(entry))
         except (TypeError, ValueError):
             continue
         if pid == terminal_pid or not is_valid_agent_process(pid):
             continue
-        ancestors = get_process_ancestors(pid)
+        try:
+            ancestors = get_process_ancestors(pid)
+        except Exception:
+            return None
         ancestor_pids = [a["pid"] for a in ancestors]
         if terminal_pid not in ancestor_pids:
             continue
@@ -7209,11 +7224,18 @@ def agent_sessions_in_window(window_address: str, terminal_pid: Any,
         info = get_process_info(pid) or {}
         tokens = (info.get("cmd") or "").split()
         agent_type = os.path.basename(tokens[0]) if tokens else ""
-        client = match_hypr_client_for_terminal(
-            ancestor_pids, info.get("cwd", ""), agent_type)
-        if client and client.get("address") == window_address:
+        try:
+            client = match_hypr_client_for_terminal(
+                ancestor_pids, info.get("cwd", ""), agent_type)
+        except Exception:
+            return None
+        if not client or not client.get("address"):
+            # An agent under this terminal that cannot be placed in a window
+            # could be in the one being closed. That is unproven, not empty.
+            return None
+        if client.get("address") == window_address:
             sessions.append(pid)
-    return sorted(sessions)
+    return sorted(sessions), True
 
 
 def _stop_status(refusal: Dict[str, Any]) -> str:
@@ -7419,33 +7441,46 @@ def kill_target(target_id: str) -> Dict[str, Any]:
         window_closed = False
         window_close_skipped = None
         addr = identity.get("window_address") or ""
-        window_sessions = agent_sessions_in_window(
+        addr_usable = bool(addr and re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", addr))
+        window_proof = (agent_sessions_in_window(
             addr,
             identity.get("terminal_pid"),
             identity.get("terminal_starttime"),
-        )
-        other_sessions = [p for p in window_sessions if p != root_pid]
-        if not addr or not re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", addr):
+        ) if addr_usable else None)
+        if not addr_usable:
             window_close_skipped = "no usable window address was recorded"
-        elif other_sessions:
-            window_close_skipped = (f"{len(other_sessions) + 1} agent sessions share this "
-                                    "terminal window; not closing it")
+        elif window_proof is None:
+            # The helper returns None, not [], when it cannot prove the set.
+            # An empty list is a real answer ("no other sessions"); None is
+            # not, and must never fall through into the close.
+            window_close_skipped = ("could not prove how many agent sessions the window "
+                                    "holds")
         else:
-            target_win = next((c for c in get_hypr_clients() if c.get("address") == addr), None)
-            if target_win:
-                win_pid = target_win.get("pid")
-                if isinstance(win_pid, int) and win_pid == root_pid:
-                    window_close_skipped = ("window process is the session root; "
-                                            "not closing it by address")
-                elif _terminal_identity_matches(target_win, identity.get("terminal_pid"),
-                                                identity.get("terminal_starttime")):
-                    close_hypr_window(addr, env)
-                    window_closed = True
-                else:
-                    window_close_skipped = ("recorded terminal identity does not match the "
-                                            "window at this address")
+            window_sessions, proven = window_proof
+            other_sessions = [p for p in window_sessions if p != root_pid]
+            if not proven:
+                window_close_skipped = ("could not prove how many agent sessions the window "
+                                        "holds")
+            elif other_sessions:
+                window_close_skipped = (f"{len(other_sessions) + 1} agent sessions share this "
+                                        "terminal window; not closing it")
             else:
-                window_close_skipped = "the recorded window is no longer present"
+                target_win = next((c for c in get_hypr_clients() if c.get("address") == addr),
+                                  None)
+                if target_win:
+                    win_pid = target_win.get("pid")
+                    if isinstance(win_pid, int) and win_pid == root_pid:
+                        window_close_skipped = ("window process is the session root; "
+                                                "not closing it by address")
+                    elif _terminal_identity_matches(target_win, identity.get("terminal_pid"),
+                                                    identity.get("terminal_starttime")):
+                        close_hypr_window(addr, env)
+                        window_closed = True
+                    else:
+                        window_close_skipped = ("recorded terminal identity does not match the "
+                                                "window at this address")
+                else:
+                    window_close_skipped = "the recorded window is no longer present"
         result = {"ok": True, "pane_id": target_id, "root_pid": root_pid,
                   "killed_pids": killed, "killed_pid": root_pid,
                   "skipped_pids": skipped, "signalled": True, "status": "signalled",

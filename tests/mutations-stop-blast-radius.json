@@ -1,5 +1,19 @@
 [
   {
+    "name": "an unproven window is not treated as empty",
+    "file": "agent_ctl.py",
+    "find": "        elif window_proof is None:\n",
+    "replace": "        elif False:\n",
+    "test": "tests.test_stop_blast_radius.SharedWindow.test_unprovable_proc_scan_does_not_fall_through_to_close"
+  },
+  {
+    "name": "an empty /proc scan is not proof",
+    "file": "agent_ctl.py",
+    "find": "    if not entries:\n",
+    "replace": "    if False:\n",
+    "test": "tests.test_stop_blast_radius.SharedWindow.test_helper_never_uses_an_empty_list_for_unknown"
+  },
+  {
     "name": "window close requires no other agent session",
     "file": "agent_ctl.py",
     "find": "        elif other_sessions:\n",
@@ -16,7 +30,7 @@
   {
     "name": "window sessions are matched by address, not just by GUI ancestry",
     "file": "agent_ctl.py",
-    "find": "        if client and client.get(\"address\") == window_address:\n",
+    "find": "        if client.get(\"address\") == window_address:\n",
     "replace": "        if client:\n",
     "test": "tests.test_stop_blast_radius.SharedWindow.test_separate_windows_of_one_gui_can_still_close_the_selected_one"
   },
