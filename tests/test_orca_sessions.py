@@ -359,19 +359,24 @@ class TestOrcaStateMapping(OrcaReaderCase):
         conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
                      ("s-pi", _record("s-pi", provider="pi", updated_ms=now_ms)))
         conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-omp", _record("s-omp", provider="omp", updated_ms=now_ms)))
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
                      ("s-agy", _record("s-agy", provider="antigravity", updated_ms=now_ms)))
-        for sid in ("s-oc2", "s-pi", "s-agy"):
+        for sid in ("s-oc2", "s-pi", "s-omp", "s-agy"):
             _chat_state(conn, sid)
         conn.commit()
         conn.close()
         ok, cards = self.read()
         self.assertTrue(ok)
         by_agent = {c["agent"]: c for c in cards}
-        self.assertEqual(set(by_agent), {"opencode", "omp", "agy"})
+        self.assertEqual(set(by_agent), {"opencode", "pi", "omp", "agy"})
         self.assertEqual(by_agent["opencode"]["agent_display"], "OpenCode")
+        self.assertEqual(by_agent["pi"]["agent_display"], "Pi")
+        self.assertNotEqual(by_agent["pi"]["agent_display"], "OMP")
         self.assertEqual(by_agent["omp"]["agent_display"], "OMP")
         self.assertEqual(by_agent["agy"]["agent_display"], "Agy")
         self.assertTrue(by_agent["opencode"]["model"].endswith("deepseek-v4.1-flash"))
+        self.assertEqual(by_agent["pi"]["model"], "")
         self.assertEqual(by_agent["omp"]["model"], "")
         self.assertEqual(by_agent["agy"]["model"], "")
 
@@ -553,12 +558,15 @@ class TestOrcaStateMapping(OrcaReaderCase):
             "junk": huge,
             "orca_skipped_records": 513,
             "orca_skipped_capped": True,
+            "orca_cli_refusal": "no trusted orca executable on PATH",
             "summary": {"total": 1},
         })
         parsed = json.loads(text)
         self.assertTrue(parsed.get("truncated"), parsed)
         self.assertEqual(parsed.get("orca_skipped_records"), 513)
         self.assertTrue(parsed.get("orca_skipped_capped"))
+        self.assertEqual(parsed.get("orca_cli_refusal"),
+                         "no trusted orca executable on PATH")
 
     def test_record_count_cap_is_reported_as_a_lower_bound(self):
         conn = _create_orca_db(self.db_path)
@@ -662,12 +670,15 @@ class TestOrcaStateMapping(OrcaReaderCase):
         old_skipped = ac._ORCA_DB_SKIPPED
         old_reason = ac._ORCA_READ_DEGRADED
         old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        old_cli_reason = ac._ORCA_CLI_REFUSAL
         ac._ORCA_DB_SKIPPED = 513
         ac._ORCA_READ_DEGRADED = "state DB schema missing"
         ac._ORCA_RECORD_COUNT_CAPPED = True
+        ac._ORCA_CLI_REFUSAL = "'orca' is not a trusted executable"
         self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
         self.addCleanup(setattr, ac, "_ORCA_READ_DEGRADED", old_reason)
         self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        self.addCleanup(setattr, ac, "_ORCA_CLI_REFUSAL", old_cli_reason)
         with mock.patch.object(ac, "get_herdr_server_pids", return_value=[]), \
              mock.patch.object(ac, "herdr_session_sockets", return_value=[]), \
              mock.patch.object(ac, "herdr_core_sockets", return_value=[]), \
@@ -681,6 +692,8 @@ class TestOrcaStateMapping(OrcaReaderCase):
         self.assertEqual(data["orca_skipped_records"], 513)
         self.assertTrue(data["orca_skipped_capped"])
         self.assertEqual(data["orca_read_degraded"], "state DB schema missing")
+        self.assertEqual(data["orca_cli_refusal"],
+                         "'orca' is not a trusted executable")
 
 
 class TestOrcaReaderConfinement(OrcaReaderCase):
@@ -988,6 +1001,21 @@ class TestOrcaMergeAndAncestorGuard(OrcaReaderCase):
         self.assertFalse(rows[1]["can_focus"])
         self.assertFalse(rows[1]["can_control"])
 
+    def test_pi_terminal_card_is_pi_not_omp(self):
+        term = {
+            "handle": "h-pi", "connected": True, "title": "Pi",
+            "worktreePath": "/home/alberto/repo/pi-project", "branch": "main",
+            "lastOutputAt": 1,
+        }
+        with mock.patch.object(ac, "read_orca_sessions", return_value=(False, [])), \
+             mock.patch.object(ac, "query_orca_terminals", return_value=[term]), \
+             mock.patch.object(ac, "find_latest_session_for_cwd", return_value=None):
+            rows = ac.scan_orca_agents(set())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["agent"], "pi")
+        self.assertEqual(rows[0]["agent_display"], "Pi")
+        self.assertNotEqual(rows[0]["agent_display"], "OMP")
+
     def test_folder_workspace_prefix_dedupes_when_neither_side_has_a_pid(self):
         """A `folder:<uuid>` record has no path half; the id PREFIX must join.
 
@@ -1250,6 +1278,10 @@ class TestOrcaProcessClassification(unittest.TestCase):
         self.assertIsNone(ac._orca_terminal_pid({}))
         self.assertIsNone(ac._orca_terminal_pid({"pid": "5"}))
 
+    def test_pi_terminal_title_classifies_as_pi(self):
+        self.assertEqual(ac.classify_orca_terminal({"title": "Pi"}), "pi")
+        self.assertNotEqual(ac.classify_orca_terminal({"title": "Pi"}), "omp")
+
 
 class TestOrcaReaderSqlGuards(unittest.TestCase):
     def test_byte_bound_precedes_json_valid_in_the_candidate_query(self):
@@ -1273,6 +1305,7 @@ class TestOrcaPanelWiring(unittest.TestCase):
         self.assertIn("orca_skipped_records", qml)
         self.assertIn("orca_skipped_capped", qml)
         self.assertIn("orca_read_degraded", qml)
+        self.assertIn("orca_cli_refusal", qml)
         self.assertIn("orcaSkipped > 0", qml)
         self.assertIn("orcaCapped", qml)
         self.assertIn("Boolean(root.rawData && root.rawData.orca_skipped_capped)", qml)
@@ -1282,6 +1315,7 @@ class TestOrcaPanelWiring(unittest.TestCase):
         self.assertIn("Orca record skipped", qml)
         self.assertIn("Orca records skipped", qml)
         self.assertIn('if (orcaReason) return "Orca read degraded: "', qml)
+        self.assertIn('if (orcaCliReason) return "Orca CLI refused: "', qml)
 
     @staticmethod
     def _badge(status, waiting_kind=None):

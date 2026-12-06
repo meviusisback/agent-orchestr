@@ -22,6 +22,8 @@ import pwd
 import re
 import signal
 import selectors
+import shlex
+import shutil
 import ssl
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -1447,9 +1449,33 @@ def redact_secrets(text: str) -> str:
     t = re.sub(r"\b(sk-[a-zA-Z0-9_-]{8})[a-zA-Z0-9_-]{12,}\b", r"\1…[REDACTED]", t)
     # GitHub tokens
     t = re.sub(r"\b(ghp_[a-zA-Z0-9]{4})[a-zA-Z0-9]{16,}\b", r"\1…[REDACTED]", t)
+    t = re.sub(r"\b((?:gho|ghu|ghs|ghr)_[a-zA-Z0-9]{4})[a-zA-Z0-9]{12,}\b", r"\1…[REDACTED]", t)
     t = re.sub(r"\b(github_pat_[a-zA-Z0-9_]{4})[a-zA-Z0-9_]{16,}\b", r"\1…[REDACTED]", t)
+    # GitLab personal/project access tokens (20-char random tail; require a
+    # digit so prose like "glpat-format-documentation" is not eaten).
+    t = re.sub(r"\b(glpat-[a-zA-Z0-9]{4})(?=[a-zA-Z0-9_-]*\d)[a-zA-Z0-9_-]{16,}\b", r"\1…[REDACTED]", t)
+    # Stripe live/test secret and restricted keys
+    t = re.sub(r"\b((?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{4})[a-zA-Z0-9]{10,}\b", r"\1…[REDACTED]", t)
+    # Hugging Face / npm / PyPI tokens, at their real body lengths so short
+    # identifier-shaped words do not match.
+    t = re.sub(r"\b(hf_[a-zA-Z0-9]{4})[a-zA-Z0-9]{30,}\b", r"\1…[REDACTED]", t)
+    t = re.sub(r"\b(npm_[a-zA-Z0-9]{4})[a-zA-Z0-9]{32,}\b", r"\1…[REDACTED]", t)
+    t = re.sub(r"\b(pypi-[a-zA-Z0-9_-]{4})[a-zA-Z0-9_-]{46,}\b", r"\1…[REDACTED]", t)
+    # Google API keys
+    t = re.sub(r"\b(AIza[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{12,}\b", r"\1…[REDACTED]", t)
+    # Slack bot/user/app/refresh tokens. Real `xox*` bodies start with the
+    # workspace/team digits and `xapp` with its version (`xapp-1-`), so a
+    # letters-only identifier such as "xoxb-configuration-value" is not a token.
+    t = re.sub(r"\b(xox[abposr]-\d{4})[a-zA-Z0-9-]{10,}\b", r"\1…[REDACTED]", t)
+    t = re.sub(r"\b(xapp-\d+-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{6,}\b", r"\1…[REDACTED]", t)
     # AWS Access Key IDs
     t = re.sub(r"\b(AKIA[0-9A-Z]{4})[0-9A-Z]{12}\b", r"\1…[REDACTED]", t)
+    # PEM/PGP private-key blocks and three-segment JWTs. A complete block is
+    # matched up to 256 KiB; an unclosed or larger block is redacted from its
+    # BEGIN marker onward, so a 5000-character key is never left in clear.
+    t = re.sub(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,262144}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", "[PRIVATE KEY REDACTED]", t)
+    t = re.sub(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*", "[PRIVATE KEY REDACTED]", t)
+    t = re.sub(r"\b(eyJ[a-zA-Z0-9_-]{10,})\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b", r"\1…[REDACTED]", t)
     # Bearer tokens
     t = re.sub(r"(Bearer\s+)[a-zA-Z0-9._~+/-]{16,}", r"\1[REDACTED]", t, flags=re.IGNORECASE)
     # Inline key-value tokens (e.g., api_key = "...", token: '...')
@@ -3559,7 +3585,219 @@ def shorten_path(path: str) -> str:
 # Hyprland windows, so they are invisible to scan_standalone_agents() and must
 # be collected here.
 
-ORCA_CLI = os.environ.get("ORCA_CLI_PATH", "orca")
+ORCA_CLI_ENV = "ORCA_CLI_PATH"
+# The CLI child gets this PATH no matter what the caller's PATH is. A shebang
+# like `#!/usr/bin/env bash` then resolves bash here, not from a substituted
+# earlier PATH entry.
+ORCA_CLI_SAFE_PATH = "/usr/bin:/bin"
+# Known install locations, including the shim Orca itself puts on PATH on this
+# platform. PATH itself is not trusted; the path it resolves to is checked.
+_ORCA_CLI_KNOWN_PATHS = (
+    "/usr/bin/orca",
+    "/usr/local/bin/orca",
+    "/opt/orca/bin/orca",
+    os.path.join(os.path.expanduser("~"), ".local", "bin", "orca"),
+    os.path.join(os.path.expanduser("~"), ".config", "orca",
+                 "linux-orca-cli-shim", "orca"),
+)
+
+
+def _orca_cli_chain_trusted(path: str,
+                            ancestor_uids: Optional[Sequence[int]] = None) -> bool:
+    """Every directory above `path` is ours-or-root owned and not writable.
+
+    A trusted file behind a writable or foreign-owned directory can be replaced
+    between the check and exec, so the file check alone is not enough. The
+    sticky-bit exception matches the other trust walks in this file: /tmp can
+    be a safe parent because another user cannot rename our entry there.
+
+    `ancestor_uids` is the injectable trust anchor (same contract as
+    `validated_home`). The default is root plus this euid; a bwrap user
+    namespace maps root to another uid, and a caller that knows the sandbox
+    shape can pass that uid rather than making the guard weaker.
+    """
+    trusted_uids = ((0, os.geteuid())
+                    if ancestor_uids is None else tuple(ancestor_uids))
+    current = os.path.dirname(path)
+    while True:
+        try:
+            info = os.stat(current)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        if info.st_uid not in trusted_uids:
+            return False
+        writable = stat.S_IMODE(info.st_mode) & 0o022
+        if writable and not info.st_mode & stat.S_ISVTX:
+            return False
+        parent = os.path.dirname(current)
+        if current == "/" or parent == current:
+            return True
+        current = parent
+
+
+def _orca_cli_trusted_uids(ancestor_uids: Optional[Sequence[int]]) -> Tuple[int, ...]:
+    """File owners accepted for the CLI: root plus this uid, or the injected set."""
+    return ((0, os.geteuid())
+            if ancestor_uids is None else tuple(ancestor_uids))
+
+
+def _orca_cli_file_trusted(path: str,
+                           ancestor_uids: Optional[Sequence[int]] = None) -> Optional[str]:
+    """Resolve `path` to a trusted regular executable file, else None."""
+    if not path or not os.path.isabs(path):
+        return None
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
+    if not os.path.isabs(real):
+        return None
+    try:
+        info = os.stat(real)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    if info.st_uid not in _orca_cli_trusted_uids(ancestor_uids):
+        return None
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        return None
+    if not os.access(real, os.X_OK):
+        return None
+    if not _orca_cli_chain_trusted(real, ancestor_uids):
+        return None
+    return real
+
+
+def _orca_cli_shebang_trusted(real: str,
+                              ancestor_uids: Optional[Sequence[int]] = None) -> bool:
+    """True for an ELF executable or a script with a trusted absolute interpreter.
+
+    A script's shebang must name an absolute interpreter, and that interpreter
+    must pass the same file trust check. For the common `#!/usr/bin/env bash`
+    form the command after `env` is resolved only through ORCA_CLI_SAFE_PATH;
+    the child is also launched with that fixed PATH, so a hostile `bash`
+    earlier on the caller's PATH can neither validate nor run.
+    """
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        head = os.read(fd, 512)
+    finally:
+        os.close(fd)
+    if head.startswith(b"\x7fELF"):
+        return True
+    if not head.startswith(b"#!"):
+        return False
+    first_line = head.split(b"\n", 1)[0][2:].decode("utf-8", errors="replace").strip()
+    try:
+        parts = shlex.split(first_line)
+    except ValueError:
+        return False
+    if not parts:
+        return False
+    interpreter = parts[0]
+    if not os.path.isabs(interpreter):
+        return False
+    if _orca_cli_file_trusted(interpreter, ancestor_uids) is None:
+        return False
+    if os.path.basename(interpreter) != "env":
+        return True
+    command = ""
+    for arg in parts[1:]:
+        if arg in ("-S", "-i", "-0", "-v", "--"):
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", arg):
+            continue
+        if arg.startswith("-"):
+            continue
+        command = arg
+        break
+    if not command:
+        return False
+    if os.path.isabs(command):
+        return _orca_cli_file_trusted(command, ancestor_uids) is not None
+    if os.sep in command:
+        return False
+    found = shutil.which(command, path=ORCA_CLI_SAFE_PATH)
+    return bool(found and _orca_cli_file_trusted(found, ancestor_uids))
+
+
+def _orca_cli_trusted_executable(path: str,
+                                 ancestor_uids: Optional[Sequence[int]] = None) -> Optional[str]:
+    """Resolve `path` and return it only when it is a trusted executable.
+
+    Both ELF binaries and scripts are accepted; scripts must pass the shebang
+    rule in `_orca_cli_shebang_trusted`.
+    """
+    real = _orca_cli_file_trusted(path, ancestor_uids)
+    if real is None:
+        return None
+    if not _orca_cli_shebang_trusted(real, ancestor_uids):
+        return None
+    return real
+
+
+def _orca_cli_exec_env() -> Dict[str, str]:
+    """Explicit child environment with a fixed absolute PATH.
+
+    Copying the rest preserves what the runtime legitimately needs (HOME,
+    XDG_RUNTIME_DIR, display/session values). Dropping PATH plus the loader,
+    interpreter and shell startup hooks is what stops the caller's environment
+    from choosing what a validated binary loads or runs.
+    """
+    env = dict(os.environ)
+    env["PATH"] = ORCA_CLI_SAFE_PATH
+    for name in (
+        "BASH_ENV", "ENV", "CDPATH",
+        "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH",
+        "PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS",
+    ):
+        env.pop(name, None)
+    return env
+
+
+def resolve_orca_cli(override: Optional[str] = None,
+                     ancestor_uids: Optional[Sequence[int]] = None) -> Tuple[str, str]:
+    """Return ``(absolute_path, "")`` or ``("", refusal_reason)``.
+
+    Known install locations are tried first, then ``shutil.which("orca")``.
+    PATH is never trusted blindly: whichever path it resolves to still has to
+    pass the owner/mode/executable and ancestor-chain checks. An explicit
+    ``ORCA_CLI_PATH`` (or the `override` argument) is honoured, but only after
+    the same check.
+    """
+    explicit = os.environ.get(ORCA_CLI_ENV) if override is None else override
+    if explicit:
+        trusted = _orca_cli_trusted_executable(explicit, ancestor_uids)
+        if trusted:
+            return trusted, ""
+        if not os.path.isabs(str(explicit)):
+            return "", f"{explicit!r} is not an absolute path"
+        return "", f"{explicit!r} is not a trusted executable"
+    for candidate in _ORCA_CLI_KNOWN_PATHS:
+        trusted = _orca_cli_trusted_executable(candidate, ancestor_uids)
+        if trusted:
+            return trusted, ""
+    found = shutil.which("orca")
+    if found:
+        trusted = _orca_cli_trusted_executable(found, ancestor_uids)
+        if trusted:
+            return trusted, ""
+    return "", "no trusted orca executable on PATH or in " + ", ".join(_ORCA_CLI_KNOWN_PATHS)
+
+
+# Resolved once per collector process (each panel poll is a fresh process).
+# query_orca_terminals() validates again before every spawn, so a file swapped
+# between resolution and the probe is refused instead of exec'd.
+ORCA_CLI, _ORCA_CLI_RESOLVE_REASON = resolve_orca_cli()
 _ORCA_CACHE: Dict[str, Any] = {
     "ts": 0.0,
     "failed_ts": 0.0,
@@ -3585,13 +3823,19 @@ _ORCA_RECORD_COUNT_CAPPED = False
 # query error, deadline). Kept separate from the record count so "nothing was
 # dropped" and "nothing was read" cannot be confused.
 _ORCA_READ_DEGRADED = ""
+# Non-empty when no trusted orca CLI could be spawned. This is a distinct
+# failure from a DB read: the state DB may be fine while the terminal roster
+# (such as `orca:term:` cards) is missing, so the footer must say so.
+_ORCA_CLI_REFUSAL = ""
 
 # Map an Orca terminal to a known agent type from its cleaned title. Titles
 # like "Hermes", "OMP" or "Pi" are set by Orca's own tab-title detection.
 _ORCA_AGENT_ALIASES = {
     "hermes": "hermes",
     "omp": "omp",
-    "pi": "omp",
+    # Orca's terminal-title detection names Pi separately; keep it distinct from
+    # OMP so a `pi` terminal and a `pi` DB record cannot disagree in the roster.
+    "pi": "pi",
     "claude": "claude",
     "codex": "codex",
     "opencode": "opencode",
@@ -3690,7 +3934,7 @@ def _preview_confirms_agent(preview_lower: str, agent_type: str, model_token: st
     if any(m and m.lower() in preview_lower for m in _ORCA_PREVIEW_CHROME_MARKERS.get(agent_type, ())):
         return True
     # The CLI's own name spelled out in the visible output.
-    own_name = next((n for n, a in _ORCA_AGENT_ALIASES.items() if a == agent_type and n != "pi"), "")
+    own_name = next((n for n, a in _ORCA_AGENT_ALIASES.items() if a == agent_type), "")
     if own_name and _contains_word(preview_lower, own_name):
         return True
     # Generic full-screen TUI frame: box-drawing structure a shell never draws.
@@ -4431,6 +4675,27 @@ def _drain_orca_stdout(proc: "subprocess.Popen[bytes]", deadline: float) -> Tupl
         selector.close()
 
 
+def _orca_cli_for_spawn() -> Tuple[str, str]:
+    """Re-validate the configured CLI and return ``(path, "")`` or a refusal.
+
+    `ORCA_CLI` is an injection point for the suite (and may be empty when no
+    trusted binary was found at import); every value is validated again here so
+    a file swapped after resolution is refused instead of exec'd.
+    """
+    if ORCA_CLI:
+        trusted = _orca_cli_trusted_executable(ORCA_CLI)
+        if trusted:
+            return trusted, ""
+        return "", f"{ORCA_CLI!r} is not a trusted executable"
+    return resolve_orca_cli()
+
+
+def _orca_cli_refusal(reason: str) -> None:
+    """Record why the CLI was refused (empty clears it for the footer)."""
+    global _ORCA_CLI_REFUSAL
+    _ORCA_CLI_REFUSAL = str(reason or "")[:160]
+
+
 def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
     """Return the live terminals known to the Orca runtime, cached briefly.
 
@@ -4517,6 +4782,18 @@ def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
         # on it — the wall-clock arm is the always-available release.
         return _ORCA_CACHE["terminals"]
 
+    cli, cli_refusal = _orca_cli_for_spawn()
+    if not cli:
+        print(f"agent_ctl: orca CLI refused ({cli_refusal}); skipping Orca terminal scan",
+              file=sys.stderr)
+        _orca_cli_refusal(cli_refusal or "no trusted orca executable")
+        _ORCA_CACHE["failed_ts"] = time.monotonic()
+        _ORCA_CACHE["failed_tick"] = _ORCA_CACHE["tick"]
+        return _ORCA_CACHE["terminals"]
+    # A resolved CLI is a clean probe start; clear a refusal left by an earlier
+    # tick so the footer does not keep claiming the roster is missing.
+    _orca_cli_refusal("")
+
     # Clamp to the tick, then hold back what the teardown needs. A probe
     # admitted below the floor could reach the panel's watchdog while still
     # inside its finally block, which is the exact kill this guards against.
@@ -4537,10 +4814,11 @@ def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
         deadline = time.monotonic() + budget
         parent_pid = os.getpid()
         proc = subprocess.Popen(
-            [ORCA_CLI, "terminal", "list", "--json"],
+            [cli, "terminal", "list", "--json"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=_orca_cli_exec_env(),
             start_new_session=True,
             preexec_fn=_orca_child_preexec(parent_pid),
         )
@@ -4807,7 +5085,7 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
                 "origin": "orca",
                 "origin_label": "Orca Terminal",
                 "agent": agent_type,
-                "agent_display": agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize(),
+                "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
                 "status": effective_status,
                 "title": effective_title,
                 "detail": detail_display,
@@ -5604,10 +5882,13 @@ def normalize_orca_provider(provider: Any) -> Tuple[str, str]:
         raw = "opencode"
     elif raw == "antigravity":
         raw = "agy"
-    elif raw == "pi":
-        raw = "omp"
+    # `pi` is its own provider in Orca's records. Do NOT collapse it into
+    # `omp`: the two are separate tools, and an owner-reported roster showed
+    # 19 live `pi` sessions wearing the OMP label next to 12 older real `omp`
+    # sessions. The terminal-title heuristic aliases are separate and unchanged.
     displays = {
         "omp": "OMP",
+        "pi": "Pi",
         "opencode": "OpenCode",
         "agy": "Agy",
         "claude": "Claude",
@@ -5778,6 +6059,14 @@ def read_orca_sessions(
         # lastTurn.prompt truncated the JSON; the bound is now applied to the
         # whole record BEFORE extraction, and a non-text prompt is never
         # serialised (objects/arrays would otherwise materialise first).
+        #
+        # Scan-cost assumption: the WHERE clause materialises a decoded blob per
+        # examined row (length(CAST(... AS BLOB)) plus the JSON predicates) and
+        # the ORDER BY over json_extract has no index, so LIMIT is a slice of
+        # the result, not a bound on the scan. That is acceptable only because
+        # agent_session_records is assumed small (a per-user Orca state DB); on
+        # a huge table the cost would scale with the table, not with
+        # ORCA_MAX_CANDIDATES.
         try:
             candidate_rows = cur.execute(
                 "SELECT session_id, "
@@ -6755,7 +7044,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                             "origin": "orca",
                             "origin_label": "Orca Session",
                             "agent": agent_type,
-                            "agent_display": agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize(),
+                            "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
                             "status": "working" if info.get("state") in ("R", "D") else "idle",
                             "title": (f"{agent_type.upper()} session in {repo_name}"
                                       if repo_name else f"{agent_type.upper()} session"),
@@ -6885,7 +7174,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                         "origin": "t3",
                         "origin_label": "T3 Code",
                         "agent": agent_type,
-                        "agent_display": agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize(),
+                        "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
                         "status": effective_status,
                         "title": effective_title,
                         "detail": detail_display,
@@ -6914,7 +7203,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                     "origin": "terminal",
                     "origin_label": f"Terminal ({term_name.capitalize()})",
                     "agent": agent_type,
-                    "agent_display": agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize(),
+                    "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
                     "status": effective_status,
                     "title": effective_title,
                     "detail": detail_display,
@@ -7205,7 +7494,7 @@ def fetch_all_agents() -> Dict[str, Any]:
                 if remote_machine
                 else ("Herdr (Desktop)" if is_hermes_desktop else "Herdr")
             )
-            display_name = "Hermes Desktop" if is_hermes_desktop else (agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize())
+            display_name = "Hermes Desktop" if is_hermes_desktop else (agent_type.upper() if agent_type == "omp" else agent_type.capitalize())
 
             if status == "working":
                 working_count += 1
@@ -7352,7 +7641,7 @@ def fetch_all_agents() -> Dict[str, Any]:
 
                 origin = "herdr_desktop" if is_hermes_desktop else "herdr"
                 origin_label = "Herdr (Desktop)" if is_hermes_desktop else "Herdr"
-                display_name = "Hermes Desktop" if is_hermes_desktop else (agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize())
+                display_name = "Hermes Desktop" if is_hermes_desktop else (agent_type.upper() if agent_type == "omp" else agent_type.capitalize())
 
                 if status == "working":
                     working_count += 1
@@ -7549,6 +7838,7 @@ def fetch_all_agents() -> Dict[str, Any]:
         "orca_skipped_records": _ORCA_DB_SKIPPED,
         "orca_skipped_capped": _ORCA_RECORD_COUNT_CAPPED,
         "orca_read_degraded": _ORCA_READ_DEGRADED,
+        "orca_cli_refusal": _ORCA_CLI_REFUSAL,
         "summary": {
             "total": total,
             "working": working_count,
@@ -8765,6 +9055,7 @@ def dump_status_json(data: Dict[str, Any]) -> str:
         "orca_skipped_records": _bounded_number(payload.get("orca_skipped_records") or 0),
         "orca_skipped_capped": bool(payload.get("orca_skipped_capped", False)),
         "orca_read_degraded": _clip_text(payload.get("orca_read_degraded"), 120),
+        "orca_cli_refusal": _clip_text(payload.get("orca_cli_refusal"), 160),
         "summary": counts,
         "agents": [],
         "workspaces": [],

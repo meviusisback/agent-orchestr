@@ -320,5 +320,117 @@
     "find": "        \"orca_skipped_capped\": bool(payload.get(\"orca_skipped_capped\", False)),\n",
     "replace": "        \"orca_skipped_capped\": False,\n",
     "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_dump_status_json_fallback_keeps_the_capped_flag"
+  },
+  {
+    "name": "Google API keys are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(AIza[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{12,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "Slack bot tokens are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(xox[abposr]-\\d{4})[a-zA-Z0-9-]{10,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "Slack app tokens are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(xapp-\\d+-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{6,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "Stripe short-token shapes are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b((?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{4})[a-zA-Z0-9]{10,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "GitLab short-token shapes are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(glpat-[a-zA-Z0-9]{4})(?=[a-zA-Z0-9_-]*\\d)[a-zA-Z0-9_-]{16,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "Hugging Face tokens are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(hf_[a-zA-Z0-9]{4})[a-zA-Z0-9]{30,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "npm tokens are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(npm_[a-zA-Z0-9]{4})[a-zA-Z0-9]{32,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "PyPI tokens are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(pypi-[a-zA-Z0-9_-]{4})[a-zA-Z0-9_-]{46,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "PyPI identifier shape is not over-matched",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(pypi-[a-zA-Z0-9_-]{4})[a-zA-Z0-9_-]{46,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "    t = re.sub(r\"\\b(pypi-[a-zA-Z0-9_-]{12,})\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "test": "tests.test_peer_sources.RedactionShapes.test_identifier_shaped_text_is_not_redacted"
+  },
+  {
+    "name": "GitLab identifier shape is not over-matched",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(glpat-[a-zA-Z0-9]{4})(?=[a-zA-Z0-9_-]*\\d)[a-zA-Z0-9_-]{16,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "    t = re.sub(r\"\\b(glpat-[a-zA-Z0-9_-]{12,})\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "test": "tests.test_peer_sources.RedactionShapes.test_identifier_shaped_text_is_not_redacted"
+  },
+  {
+    "name": "Slack bot identifier shape is not over-matched",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(xox[abposr]-\\d{4})[a-zA-Z0-9-]{10,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "    t = re.sub(r\"\\b(xox[abposr]-[a-zA-Z0-9-]{4}[a-zA-Z0-9-]{12,})\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "test": "tests.test_peer_sources.RedactionShapes.test_identifier_shaped_text_is_not_redacted"
+  },
+  {
+    "name": "Slack app identifier shape is not over-matched",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(xapp-\\d+-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{6,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "    t = re.sub(r\"\\b(xapp-[a-zA-Z0-9-]{4}[a-zA-Z0-9-]{12,})\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "test": "tests.test_peer_sources.RedactionShapes.test_identifier_shaped_text_is_not_redacted"
+  },
+  {
+    "name": "Orca terminal pi title stays distinct from omp",
+    "file": "agent_ctl.py",
+    "find": "    \"pi\": \"pi\",\n",
+    "replace": "    \"pi\": \"omp\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_pi_terminal_card_is_pi_not_omp"
+  },
+  {
+    "name": "Orca provider pi stays distinct from omp",
+    "file": "agent_ctl.py",
+    "find": "    if raw == \"opencode2\":\n        raw = \"opencode\"\n",
+    "replace": "    if raw == \"opencode2\":\n        raw = \"opencode\"\n    elif raw == \"pi\":\n        raw = \"omp\"\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_provider_mapping_and_model_only_when_present"
+  },
+  {
+    "name": "large PEM private keys are still redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]{0,262144}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----\", \"[PRIVATE KEY REDACTED]\", t)\n",
+    "replace": "    t = re.sub(r\"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]{0,4096}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----\", \"[PRIVATE KEY REDACTED]\", t)\n",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "PGP private key blocks are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]{0,262144}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----\", \"[PRIVATE KEY REDACTED]\", t)\n",
+    "replace": "    t = re.sub(r\"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]{0,262144}?-----END [A-Z0-9 ]*PRIVATE KEY-----\", \"[PRIVATE KEY REDACTED]\", t)\n",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
   }
 ]

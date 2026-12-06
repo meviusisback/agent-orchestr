@@ -450,6 +450,57 @@ class PeerScrubbing(unittest.TestCase):
         self.assertEqual(ac.scrub_peer_text("hello world", ["a"]), "hello world")
 
 
+class RedactionShapes(unittest.TestCase):
+    """The added prefix shapes are redacted without eating their neighbours."""
+
+    def test_new_key_shapes_are_redacted_and_context_survives(self):
+        # Built by concatenation so this source file never contains a
+        # contiguous credential-shaped string.
+        shapes = {
+            "google-api": "AIza" + "Sy" + "a" * 33,
+            "slack-bot": "xoxb-" + "1234" + "-" + "a" * 16,
+            "slack-app": "xapp-" + "1-" + "1234" + "-" + "a" * 16,
+            "stripe-secret": "sk_" + "live_" + "abcd" + "efgh5678ijkl",
+            "stripe-restricted": "rk_" + "test_" + "abcd" + "efgh5678ijkl",
+            "github-oauth": "gho_" + "abcd" + "efgh5678ijkl",
+            "gitlab-pat": "glpat-" + "abcd" + "efgh5678ijkl" + "mnop",
+            "huggingface": "hf_" + "a" * 34,
+            "npm": "npm_" + "a" * 36,
+            "pypi": "pypi-" + "a" * 50,
+            "jwt": "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12,
+            "pem": ("-----BEGIN RSA PRIVATE KEY-----\n"
+                    + "MIIEprivatebody" + "\n" + "-----END RSA PRIVATE KEY-----"),
+            "pem-large": ("-----BEGIN RSA PRIVATE KEY-----\n"
+                          + "MIIE" + "a" * 5000 + "\n"
+                          + "-----END RSA PRIVATE KEY-----"),
+            "pgp": ("-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+                    + "lQOYB" + "a" * 40 + "\n"
+                    + "-----END PGP PRIVATE KEY BLOCK-----"),
+        }
+        for label, secret in shapes.items():
+            with self.subTest(label):
+                out = ac.redact_secrets(f"before {secret} after")
+                if secret in out:
+                    # Never include the value itself in a failure message.
+                    self.fail(f"{label} shape survived redaction")
+                self.assertIn("before", out)
+                self.assertIn("after", out)
+
+    def test_identifier_shaped_text_is_not_redacted(self):
+        identifiers = (
+            "pypi-mirror-metadata-yaml",
+            "pypi-scikit-learn-package",
+            "glpat-format-documentation",
+            "xoxb-configuration-value",
+            "xapp-handler-registry-v2",
+            "npm_config_registry_url",
+        )
+        for identifier in identifiers:
+            with self.subTest(identifier):
+                text = f"see {identifier} here"
+                self.assertEqual(ac.redact_secrets(text), text)
+
+
 class _StubPeer:
     """An injectable peer_http_get replacement: no sockets, deterministic."""
 

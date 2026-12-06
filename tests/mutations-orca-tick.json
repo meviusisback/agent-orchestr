@@ -253,5 +253,110 @@
     "find": "    for sig in (signal.SIGTERM, signal.SIGKILL):\n        # Re-read the leader",
     "replace": "    for sig in (signal.SIGTERM,):\n        # Re-read the leader",
     "test": "tests.test_orca_cli_bounds.OrcaOrphanJournalCase.test_record_with_a_live_group_is_reaped"
+  },
+  {
+    "name": "PATH-resolved orca binary still passes the trust checks",
+    "file": "agent_ctl.py",
+    "find": "    found = shutil.which(\"orca\")\n    if found:\n        trusted = _orca_cli_trusted_executable(found, ancestor_uids)\n        if trusted:\n            return trusted, \"\"\n",
+    "replace": "    found = shutil.which(\"orca\")\n    if found:\n        return found, \"\"\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_world_writable_path_binary_is_refused"
+  },
+  {
+    "name": "a trusted PATH-resolved orca binary is accepted",
+    "file": "agent_ctl.py",
+    "find": "    found = shutil.which(\"orca\")\n",
+    "replace": "    found = None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_trusted_path_binary_is_accepted"
+  },
+  {
+    "name": "orca override must be an absolute path",
+    "file": "agent_ctl.py",
+    "find": "    if not path or not os.path.isabs(path):\n        return None\n",
+    "replace": "    if not path:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_relative_override_is_refused"
+  },
+  {
+    "name": "orca binary must be a regular file",
+    "file": "agent_ctl.py",
+    "find": "    if not stat.S_ISREG(info.st_mode):\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_directory_and_plain_file_are_refused"
+  },
+  {
+    "name": "orca binary owner must be this uid or root",
+    "file": "agent_ctl.py",
+    "find": "    if info.st_uid not in _orca_cli_trusted_uids(ancestor_uids):\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_foreign_owned_binary_is_refused"
+  },
+  {
+    "name": "CLI child drops loader and interpreter variables",
+    "file": "agent_ctl.py",
+    "find": "        \"BASH_ENV\", \"ENV\", \"CDPATH\",\n        \"LD_PRELOAD\", \"LD_AUDIT\", \"LD_LIBRARY_PATH\",\n        \"PYTHONPATH\", \"PYTHONHOME\", \"NODE_OPTIONS\",\n",
+    "replace": "        \"BASH_ENV\", \"ENV\", \"CDPATH\",\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_script_with_env_shebang_uses_the_fixed_path"
+  },
+  {
+    "name": "CLI child receives the fixed PATH",
+    "file": "agent_ctl.py",
+    "find": "            env=_orca_cli_exec_env(),\n",
+    "replace": "            env=dict(os.environ),\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_script_with_env_shebang_uses_the_fixed_path"
+  },
+  {
+    "name": "orca binary must not be group/other writable",
+    "file": "agent_ctl.py",
+    "find": "    if stat.S_IMODE(info.st_mode) & 0o022:\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_world_writable_absolute_binary_is_refused"
+  },
+  {
+    "name": "orca binary must be executable",
+    "file": "agent_ctl.py",
+    "find": "    if not os.access(real, os.X_OK):\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_directory_and_plain_file_are_refused"
+  },
+  {
+    "name": "orca binary ancestors must be trusted too",
+    "file": "agent_ctl.py",
+    "find": "    if not _orca_cli_chain_trusted(real, ancestor_uids):\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_world_writable_parent_is_refused"
+  },
+  {
+    "name": "ORCA_CLI_PATH override is validated like the allowlist",
+    "file": "agent_ctl.py",
+    "find": "        trusted = _orca_cli_trusted_executable(explicit, ancestor_uids)\n",
+    "replace": "        trusted = explicit if os.path.isabs(str(explicit)) else None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_override_is_validated_the_same_way"
+  },
+  {
+    "name": "CLI refusal is recorded for the footer",
+    "file": "agent_ctl.py",
+    "find": "        _orca_cli_refusal(cli_refusal or \"no trusted orca executable\")\n",
+    "replace": "        pass\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_world_writable_absolute_binary_is_refused"
+  },
+  {
+    "name": "snapshot carries the CLI refusal reason",
+    "file": "agent_ctl.py",
+    "find": "        \"orca_cli_refusal\": _ORCA_CLI_REFUSAL,\n",
+    "replace": "        \"orca_cli_refusal\": \"\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_snapshot_carries_the_orca_skipped_count_and_read_reason"
+  },
+  {
+    "name": "fallback keeps the CLI refusal reason",
+    "file": "agent_ctl.py",
+    "find": "        \"orca_cli_refusal\": _clip_text(payload.get(\"orca_cli_refusal\"), 160),\n",
+    "replace": "        \"orca_cli_refusal\": \"\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_dump_status_json_fallback_keeps_the_capped_flag"
+  },
+  {
+    "name": "panel footer surfaces the CLI refusal",
+    "file": "Panel.qml",
+    "find": "    if (orcaCliReason) return \"Orca CLI refused: \" + orcaCliReason\n",
+    "replace": "    if (false) return \"Orca CLI refused: \" + orcaCliReason\n",
+    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_footer_reads_orca_skipped_records_and_reason"
   }
 ]
