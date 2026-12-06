@@ -88,6 +88,26 @@ def _wait_gone(pid, seconds=3.0):
     return False
 
 
+def _journal_host_reason():
+    """Why this host cannot exercise the journal tests, or None when it can.
+
+    The journal directory is trusted only when every ancestor is owned by root
+    or this uid (and is not group/other writable). In a user namespace where
+    root is unmapped, root-owned ancestors such as /tmp and /usr/bin read as
+    uid 65534, so the collector deliberately disables journaling. There is then
+    no record to assert on: that is a host capability gap, not a regression.
+    """
+    probe = tempfile.gettempdir()
+    if ac._orca_dir_chain_trusted(probe):
+        return None
+    return (
+        "Orca journaling is fail-closed on this host: the runtime dir's ancestors "
+        f"must be owned by root or uid {os.getuid()}, but root-owned paths read as "
+        f"uid {os.stat(probe).st_uid} (e.g. /tmp and /usr/bin show as nobody). "
+        "No live agents or hyprctl are needed for this suite."
+    )
+
+
 class OrcaCliBoundsCase(unittest.TestCase):
     """Each test points ORCA_CLI at a purpose-built stub."""
 
@@ -519,6 +539,9 @@ class OrcaTickDeadlineCase(OrcaCliBoundsCase):
         can cross the deadline during it, so the deadline is re-checked as soon
         as the pid is known.
         """
+        reason = _journal_host_reason()
+        if reason:
+            self.skipTest(reason)
         marker = os.path.join(self.dir, "drain-ran")
         ac._TICK_DEADLINE = (time.monotonic() + ac._ORCA_MIN_BUDGET
                              + ac._ORCA_CLEANUP_RESERVE + 0.02)
@@ -585,6 +608,9 @@ class OrcaOrphanJournalCase(OrcaCliBoundsCase):
     """One record per collector; a dead collector's group is reaped."""
 
     def setUp(self):
+        reason = _journal_host_reason()
+        if reason:
+            raise unittest.SkipTest(reason)
         super().setUp()
         self._saved_deadline = ac._TICK_DEADLINE
         ac._TICK_DEADLINE = None

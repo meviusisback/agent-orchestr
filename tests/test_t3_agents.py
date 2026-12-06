@@ -24,6 +24,31 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
+def _private_home_or_skip() -> str:
+    """A writable $HOME owned by this uid, or a loud host-capability skip.
+
+    The T3 reader validates the fixture's ancestor chain from the database up
+    to `$HOME`, so the fixture must live under a private, user-owned home. A
+    read-only or foreign-owned home cannot exercise that guard; that is a host
+    limitation, not a product regression.
+    """
+    home = os.path.expanduser("~")
+    try:
+        st = os.stat(home)
+    except OSError as exc:
+        raise unittest.SkipTest(
+            f"T3 trust tests need a writable private $HOME; cannot stat {home!r}: {exc}")
+    if st.st_uid != os.getuid():
+        raise unittest.SkipTest(
+            "T3 trust tests need a $HOME owned by this uid; "
+            f"{home!r} is uid {st.st_uid}, current uid {os.getuid()}")
+    if not os.access(home, os.W_OK | os.X_OK):
+        raise unittest.SkipTest(
+            "T3 trust tests create a 0700 fixture under $HOME and walk its ancestors; "
+            f"{home!r} is not writable (no live agents or hyprctl needed for this suite)")
+    return home
+
+
 def _create_t3_db(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.executescript(
@@ -105,7 +130,8 @@ def _create_t3_db(path: str) -> sqlite3.Connection:
 
 class TestT3StateReader(unittest.TestCase):
     def setUp(self):
-        self.base = tempfile.mkdtemp(prefix="t3-agent-test-", dir=os.path.expanduser("~"))
+        self.home = _private_home_or_skip()
+        self.base = tempfile.mkdtemp(prefix="t3-agent-test-", dir=self.home)
         os.chmod(self.base, 0o700)
         self.addCleanup(shutil.rmtree, self.base, True)
         self.db_path = os.path.join(self.base, "statev2.sqlite")
@@ -1354,7 +1380,7 @@ class TestT3StateReader(unittest.TestCase):
         #    walk passes and only root-containment can reject it. (/tmp cannot be
         #    used here: its world-writable ancestor makes the chain guard fire
         #    first and masks this one.)
-        sibling = tempfile.mkdtemp(prefix="t3-sibling-", dir=os.path.expanduser("~"))
+        sibling = tempfile.mkdtemp(prefix="t3-sibling-", dir=self.home)
         self.addCleanup(shutil.rmtree, sibling, True)
         os.chmod(sibling, 0o700)
         outside = os.path.join(sibling, "evil.sqlite")
@@ -1567,7 +1593,11 @@ class TestT3ProcessAndControl(unittest.TestCase):
              mock.patch.object(ac, "read_t3_agents", return_value=(True, [t3_card])):
             rows = ac.scan_standalone_agents([], set(), set())
 
-        self.assertEqual([r["pane_id"] for r in rows], ["terminal:addr:0x222", "t3:thread-1"])
+        # The terminal card now carries its own process identity (pid + start
+        # time) so Stop can never fall back to the shared Ghostty window.
+        self.assertRegex(rows[0]["pane_id"], r"^terminal:session:201:\d+:0x222$")
+        self.assertEqual(rows[0]["pid"], 201)
+        self.assertEqual([r["pane_id"] for r in rows[1:]], ["t3:thread-1"])
         self.assertEqual(rows[1]["status"], "working")
 
     def test_fallback_t3_cards_are_not_killable_or_duplicated(self):

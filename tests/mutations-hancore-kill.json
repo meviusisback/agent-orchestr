@@ -1,0 +1,79 @@
+[
+  {
+    "name": "identity match requires the recorded pid",
+    "file": "agent_ctl.py",
+    "find": "        if candidate != pid:\n            continue\n",
+    "replace": "        if False:\n            continue\n",
+    "test": "tests.test_kill_target_identity.IdentityMatch.test_a_different_pid_with_the_same_start_time_is_not_this_identity"
+  },
+  {
+    "name": "start time rejects a reused pid",
+    "file": "agent_ctl.py",
+    "find": "    if live_start != starttime:\n        return [], {\"code\": \"identity-mismatch\",\n",
+    "replace": "    if False:\n        return [], {\"code\": \"identity-mismatch\",\n",
+    "test": "tests.test_kill_target_identity.StaleIdentityRefusals.test_reused_pid_with_a_different_start_time_is_refused"
+  },
+  {
+    "name": "defensive duplicate-candidate refusal",
+    "file": "agent_ctl.py",
+    "find": "    if len(candidates) != 1:\n        return [], {\"code\": \"ambiguous-identity\",\n",
+    "replace": "    if False:\n        return [], {\"code\": \"ambiguous-identity\",\n",
+    "test": "tests.test_kill_target_identity.AmbiguousResolution.test_defensive_duplicate_candidate_branch_refuses"
+  },
+  {
+    "name": "positive agent identity at the root",
+    "file": "agent_ctl.py",
+    "find": "    if not is_valid_agent_process(pid):\n        return [], {\"code\": \"ambiguous-identity\",\n",
+    "replace": "    if False:\n        return [], {\"code\": \"ambiguous-identity\",\n",
+    "test": "tests.test_kill_target_identity.RootIdentity.test_non_agent_root_is_refused_without_signalling"
+  },
+  {
+    "name": "Stop never walks the terminal GUI",
+    "file": "agent_ctl.py",
+    "find": "        pids, refusal = resolve_session_identity(identity)\n        if refusal:\n            return {\"ok\": False, \"target_id\": target_id, **refusal}\n        root_pid = pids[0]\n",
+    "replace": "        _addr = identity.get(\"window_address\") or \"\"\n        _win = next((c for c in get_hypr_clients() if c.get(\"address\") == _addr), None)\n        pids = agent_pids_in_window(_win.get(\"pid\")) if _win else [identity.get(\"pid\") or 0]\n        refusal = None if pids else {\"code\": \"session-gone\", \"error\": \"no agent\"}\n        if refusal:\n            return {\"ok\": False, \"target_id\": target_id, **refusal}\n        root_pid = pids[0]\n",
+    "test": "tests.test_kill_target_identity.TwoSessionsShareOneGui.test_stop_never_walks_the_shared_gui_process"
+  },
+  {
+    "name": "children come only from the verified pid's tree",
+    "file": "agent_ctl.py",
+    "find": "        tree = process_tree_identities(root_pid, identity.get(\"starttime\"))\n",
+    "replace": "        tree = [{\"pid\": root_pid, \"starttime\": identity.get(\"starttime\")}]\n",
+    "test": "tests.test_kill_target_identity.ChildrenOfVerifiedPid.test_children_are_stopped_and_nothing_outside_the_tree"
+  },
+  {
+    "name": "window close requires the recorded terminal pid",
+    "file": "agent_ctl.py",
+    "find": "    if client.get(\"pid\") != terminal_pid:\n        return False\n",
+    "replace": "    if False:\n        return False\n",
+    "test": "tests.test_kill_target_identity.StaleWindowAddress.test_address_reused_by_a_different_window_is_not_closed"
+  },
+  {
+    "name": "window close requires the recorded terminal start time",
+    "file": "agent_ctl.py",
+    "find": "    return _proc_starttime(terminal_pid) == terminal_starttime\n",
+    "replace": "    return True\n",
+    "test": "tests.test_kill_target_identity.StaleWindowAddress.test_reused_terminal_pid_start_time_is_not_closed"
+  },
+  {
+    "name": "pidfd is required to signal",
+    "file": "agent_ctl.py",
+    "find": "    if _PIDFD_OPEN is None or _PIDFD_SEND is None:\n        return [], [i.get(\"pid\") for i in identities], {\n",
+    "replace": "    if False:\n        return [], [i.get(\"pid\") for i in identities], {\n",
+    "test": "tests.test_kill_target_identity.RootIdentity.test_missing_pidfd_fails_closed"
+  },
+  {
+    "name": "a reused root is re-verified after the pidfd opens",
+    "file": "agent_ctl.py",
+    "find": "            elif current != starttime:\n                reason = \"identity-mismatch\"\n",
+    "replace": "            elif False:\n                reason = \"identity-mismatch\"\n",
+    "test": "tests.test_kill_target_identity.RootIdentity.test_root_recycled_between_resolution_and_signal_is_not_signalled"
+  },
+  {
+    "name": "a reused child is re-verified after the pidfd opens",
+    "file": "agent_ctl.py",
+    "find": "            elif current != starttime:\n                reason = \"identity-mismatch\"\n",
+    "replace": "            elif False:\n                reason = \"identity-mismatch\"\n",
+    "test": "tests.test_kill_target_identity.ChildrenOfVerifiedPid.test_reused_child_pid_is_not_signalled"
+  }
+]

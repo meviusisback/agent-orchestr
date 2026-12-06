@@ -114,10 +114,6 @@ class TestDiscoveryRegression(unittest.TestCase):
         self.assertEqual(hermes["title"], "deploy")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestHermesDesktopDedup(unittest.TestCase):
     """Issue #24: launcher parent, Wayland app child and crashpad must not
     each become a desktop:hermes card. Real shapes in fixtures/issue24-host-capture.json."""
@@ -222,3 +218,7 @@ class TestHermesDesktopDedup(unittest.TestCase):
             # Self-ppid entry can never suppress its own card.
             stats["/proc/10/stat"] = stats["/proc/10/stat"].replace(") S 1 ", ") S 10 ", 1)
             self.assertEqual(ac.hermes_desktop_gui_child_pids(10), [11])
+
+
+if __name__ == "__main__":
+    unittest.main()
