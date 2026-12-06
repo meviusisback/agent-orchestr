@@ -132,10 +132,13 @@ class HerdrTargets(KillTargetCase):
         res = ac.kill_target("herdr:default|w1:p5")
         self.assertFalse(res["ok"])
 
-    def test_unmatched_prefix_error_is_reported(self):
-        self.socket_reply = {"id": "test", "error": {"code": "pane_not_found", "message": "pane orca:term:1 not found"}}
+    def test_orca_target_is_refused_without_reaching_the_socket(self):
+        # An Orca card id must never fall through to the Herdr socket: the
+        # collector only reads Orca's DB and has no verifiable process to signal.
         res = ac.kill_target("orca:term:1")
         self.assertFalse(res["ok"])
+        self.assertIn("Orca", res["error"])
+        self.assertEqual(self.socket_calls, [])
 
 
 class HerdrCoreTargets(KillTargetCase):

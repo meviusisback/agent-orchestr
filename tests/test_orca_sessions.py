@@ -1,0 +1,695 @@
+#!/usr/bin/env python3
+"""Hermetic tests for Orca session discovery from agent-session-domain.db.
+
+Every fixture is a local temporary SQLite database; no orca binary, runtime
+socket, network or real ~/.config/orca is touched. Safe to run on a live
+desktop with real Orca sessions.
+
+Run:  python3 tests/test_orca_sessions.py
+"""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _load_agent_ctl():
+    """Load agent_ctl.py from SOURCE, never from a bytecode cache.
+
+    The mutation sweep rewrites this file between runs; a pyc whose mtime
+    (whole seconds) and size both match would hide the edit and report a guard
+    as SURVIVED when it was actually removed. Compiling the text we just read
+    cannot go stale.
+    """
+    path = os.path.join(ROOT, "agent_ctl.py")
+    module = types.ModuleType("agent_ctl_orca_test")
+    module.__file__ = path
+    with open(path, encoding="utf-8") as f:
+        code = compile(f.read(), path, "exec")
+    exec(code, module.__dict__)
+    return module
+
+
+ac = _load_agent_ctl()
+
+
+def _private_home_or_skip() -> str:
+    """A writable $HOME owned by this uid, or a loud host-capability skip."""
+    home = os.path.expanduser("~")
+    try:
+        st = os.stat(home)
+    except OSError as exc:
+        raise unittest.SkipTest(
+            f"Orca trust tests need a writable private $HOME; cannot stat {home!r}: {exc}")
+    if st.st_uid != os.getuid():
+        raise unittest.SkipTest(
+            "Orca trust tests need a $HOME owned by this uid; "
+            f"{home!r} is uid {st.st_uid}, current uid {os.getuid()}")
+    if not os.access(home, os.W_OK | os.X_OK):
+        raise unittest.SkipTest(
+            "Orca trust tests create a 0700 fixture under $HOME and walk its ancestors; "
+            f"{home!r} is not writable")
+    return home
+
+
+def _create_orca_db(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE agent_session_records (
+            session_id TEXT PRIMARY KEY,
+            record_json TEXT NOT NULL
+        );
+        CREATE TABLE journal_chat_state (
+            session_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            last_sequence INTEGER NOT NULL DEFAULT 0,
+            last_activity_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE journal_items (
+            session_id TEXT NOT NULL,
+            epoch TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL DEFAULT 0,
+            sequence INTEGER NOT NULL DEFAULT 0,
+            hidden INTEGER NOT NULL DEFAULT 0,
+            kind TEXT,
+            lifecycle_state TEXT,
+            live_work INTEGER NOT NULL DEFAULT 0,
+            prompt INTEGER NOT NULL DEFAULT 0,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY(session_id, epoch, item_id)
+        );
+        """
+    )
+    os.chmod(path, 0o600)
+    return conn
+
+
+def _record(
+    session_id: str,
+    *,
+    provider: str = "opencode2",
+    workspace: str = "repo-id::/home/alberto/repo/project",
+    workspace_kind: str = "git-worktree",
+    updated_ms: int = 1796133590000,
+    last_state: str = "open",
+    outcome=None,
+    prompt=None,
+    model=None,
+    claim: str = "live",
+):
+    record = {
+        "schemaVersion": 2,
+        "sessionId": session_id,
+        "location": {
+            "executionHostId": "local",
+            "workspaceId": workspace,
+            "workspaceKind": workspace_kind,
+        },
+        "provider": provider,
+        "createdAt": updated_ms - 60000,
+        "updatedAt": updated_ms,
+        "lease": {
+            "sessionId": session_id,
+            "claimStatus": claim,
+            "ownerProcess": {"hostId": "local", "pid": 4242},
+        },
+        "lastTurn": {
+            "state": last_state,
+            "at": updated_ms,
+            "outcome": outcome,
+        },
+    }
+    if prompt is not None:
+        record["lastTurn"]["prompt"] = prompt
+    if model is not None:
+        record["options"] = {"model": model}
+    return json.dumps(record)
+
+
+def _item(conn, session_id, item_id, *, kind="message", lifecycle=None, live_work=0,
+          prompt=0, hidden=0, sequence=1, ordinal=1, text=""):
+    payload = json.dumps({"body": {"kind": kind, "blocks": [{"type": "text", "text": text}]}})
+    conn.execute(
+        "INSERT INTO journal_items(session_id, epoch, item_id, ordinal, sequence, hidden, "
+        "kind, lifecycle_state, live_work, prompt, payload_json) "
+        "VALUES (?, 'e1', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (session_id, item_id, ordinal, sequence, hidden, kind, lifecycle, live_work, prompt, payload),
+    )
+
+
+def _chat_state(conn, session_id, workspace_id="ws", activity=1796133590000):
+    conn.execute(
+        "INSERT OR REPLACE INTO journal_chat_state(session_id, workspace_id, last_sequence, last_activity_at) "
+        "VALUES (?, ?, 1, ?)",
+        (session_id, workspace_id, activity),
+    )
+
+
+class OrcaReaderCase(unittest.TestCase):
+    def setUp(self):
+        self.home = _private_home_or_skip()
+        self.base = tempfile.mkdtemp(prefix="orca-agent-test-", dir=self.home)
+        os.chmod(self.base, 0o700)
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.db_path = os.path.join(self.base, "agent-session-domain.db")
+        self.now = 1796133600.0
+
+    def read(self):
+        return ac.read_orca_sessions(db_path=self.db_path, now=self.now, trust_root=self.base)
+
+
+class TestOrcaStateMapping(OrcaReaderCase):
+    def test_running_approval_question_error_completed_and_open_is_not_waiting(self):
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-running", _record("s-running", updated_ms=now_ms)))
+        _item(conn, "s-running", "i1", kind="turn", lifecycle="running", sequence=10)
+        _item(conn, "s-running", "i2", kind="message", sequence=11)
+
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-approval", _record("s-approval", updated_ms=now_ms)))
+        _item(conn, "s-approval", "i3", kind="approval", lifecycle="pending", sequence=20)
+
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-question", _record("s-question", updated_ms=now_ms)))
+        _item(conn, "s-question", "i4", kind="question", lifecycle="pending", sequence=30)
+
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-failure", _record("s-failure", updated_ms=now_ms,
+                                           last_state="settled", outcome="failure")))
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-cancel", _record("s-cancel", updated_ms=now_ms,
+                                          last_state="settled", outcome="cancellation")))
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-done", _record("s-done", updated_ms=now_ms,
+                                        last_state="settled", outcome="success")))
+        # lastTurn.state='open' alone must never mean waiting.
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-open", _record("s-open", updated_ms=now_ms, last_state="open")))
+        for sid in ("s-running", "s-approval", "s-question", "s-failure",
+                    "s-cancel", "s-done", "s-open"):
+            _chat_state(conn, sid)
+        conn.commit()
+        conn.close()
+
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        by_id = {c["pane_id"]: c for c in cards}
+        self.assertEqual(set(by_id), {f"orca:session:{s}" for s in (
+            "s-running", "s-approval", "s-question", "s-failure",
+            "s-cancel", "s-done", "s-open")})
+
+        self.assertEqual(by_id["orca:session:s-running"]["status"], "working")
+        self.assertEqual(by_id["orca:session:s-approval"]["status"], "waiting")
+        self.assertTrue(by_id["orca:session:s-approval"]["has_question"])
+        self.assertEqual(by_id["orca:session:s-question"]["status"], "waiting")
+        self.assertEqual(by_id["orca:session:s-failure"]["status"], "error")
+        self.assertEqual(by_id["orca:session:s-cancel"]["status"], "error")
+        self.assertEqual(by_id["orca:session:s-done"]["status"], "completed")
+        self.assertEqual(by_id["orca:session:s-open"]["status"], "idle")
+        self.assertFalse(by_id["orca:session:s-open"]["has_question"])
+
+        for card in cards:
+            self.assertFalse(card["can_focus"])
+            self.assertFalse(card["can_control"])
+            self.assertEqual(card["origin"], "orca")
+
+    def test_live_work_maps_to_working(self):
+        conn = _create_orca_db(self.db_path)
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-live", _record("s-live", updated_ms=int(self.now * 1000) - 5000)))
+        _item(conn, "s-live", "i1", kind="status", live_work=1, sequence=1)
+        _chat_state(conn, "s-live")
+        conn.commit()
+        conn.close()
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual(cards[0]["status"], "working")
+
+    def test_one_card_per_session_with_many_journal_items(self):
+        conn = _create_orca_db(self.db_path)
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-many", _record("s-many", updated_ms=int(self.now * 1000) - 5000)))
+        for i in range(1, 12):
+            _item(conn, "s-many", f"i{i}", kind="message", sequence=i, text=f"line {i}")
+        _item(conn, "s-many", "turn", kind="turn", lifecycle="running", sequence=20)
+        _item(conn, "s-many", "prompt", kind="message", prompt=1, sequence=21, text="latest")
+        _chat_state(conn, "s-many")
+        conn.commit()
+        conn.close()
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-many"])
+
+    def test_card_identity_is_the_record_session_id_not_the_row_key(self):
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        # The row key is deliberately different: the card identity must come
+        # from the record's sessionId, not from the table key.
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("row-key-is-not-identity", _record("canonical-id", updated_ms=now_ms)))
+        _chat_state(conn, "canonical-id")
+        conn.commit()
+        conn.close()
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:canonical-id"])
+
+    def test_provider_mapping_and_model_only_when_present(self):
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-oc2", _record("s-oc2", provider="opencode2", updated_ms=now_ms,
+                                       model="opencode-go/deepseek-v4.1-flash")))
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-pi", _record("s-pi", provider="pi", updated_ms=now_ms)))
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-agy", _record("s-agy", provider="antigravity", updated_ms=now_ms)))
+        for sid in ("s-oc2", "s-pi", "s-agy"):
+            _chat_state(conn, sid)
+        conn.commit()
+        conn.close()
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        by_agent = {c["agent"]: c for c in cards}
+        self.assertEqual(set(by_agent), {"opencode", "omp", "agy"})
+        self.assertEqual(by_agent["opencode"]["agent_display"], "OpenCode")
+        self.assertEqual(by_agent["omp"]["agent_display"], "OMP")
+        self.assertEqual(by_agent["agy"]["agent_display"], "Agy")
+        self.assertTrue(by_agent["opencode"]["model"].endswith("deepseek-v4.1-flash"))
+        self.assertEqual(by_agent["omp"]["model"], "")
+        self.assertEqual(by_agent["agy"]["model"], "")
+
+    def test_prompt_choice_settled_vs_live_redaction_and_cap(self):
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        secret = "sk-ant-api03-secretvalue1234567890abcdef"
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-done", _record("s-done", updated_ms=now_ms, last_state="settled",
+                                        outcome="success", prompt="settled " + secret)))
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-live", _record("s-live", updated_ms=now_ms, last_state="open",
+                                        prompt="stale settled prompt")))
+        _item(conn, "s-live", "turn", kind="turn", lifecycle="running", sequence=1)
+        _item(conn, "s-live", "p10", kind="message", prompt=1, sequence=10,
+              text="older prompt")
+        _item(conn, "s-live", "p20", kind="message", prompt=1, sequence=20,
+              text="newest live prompt " + "x" * 800)
+        _item(conn, "s-live", "hidden", kind="message", prompt=1, hidden=1, sequence=999,
+              text="hidden prompt must not win")
+        for sid in ("s-done", "s-live"):
+            _chat_state(conn, sid)
+        conn.commit()
+        conn.close()
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        by_id = {c["pane_id"]: c for c in cards}
+        done = by_id["orca:session:s-done"]
+        self.assertTrue(done["title"].startswith("settled"), done["title"])
+        self.assertNotIn("secretvalue1234567890", done["title"])
+        live = by_id["orca:session:s-live"]
+        self.assertTrue(live["title"].startswith("newest live prompt"))
+        self.assertNotIn("stale settled", live["title"])
+        self.assertNotIn("hidden prompt", live["title"])
+        self.assertLessEqual(len(live["title"]), ac.MAX_PROMPT_CHARS)
+
+
+class TestOrcaReaderConfinement(OrcaReaderCase):
+    def test_missing_db_is_silent_and_yields_no_cards(self):
+        missing = os.path.join(self.base, "does-not-exist.db")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok, cards = ac.read_orca_sessions(db_path=missing, now=self.now, trust_root=self.base)
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+        self.assertEqual(err.getvalue(), "")
+
+    def test_corrupt_db_is_silent_and_never_echoes_content(self):
+        secret = "sk-ant-api03-secretvalue1234567890abcdef"
+        with open(self.db_path, "wb") as f:
+            f.write(f"not a sqlite database {secret}".encode())
+        os.chmod(self.db_path, 0o600)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok, cards = ac.read_orca_sessions(db_path=self.db_path, now=self.now, trust_root=self.base)
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+        self.assertEqual(err.getvalue(), "")
+        self.assertNotIn(secret, err.getvalue())
+
+    def test_symlinked_db_is_refused(self):
+        real = os.path.join(self.base, "real.db")
+        conn = _create_orca_db(real)
+        conn.close()
+        link = os.path.join(self.base, "link.db")
+        os.symlink(real, link)
+        ok, cards = ac.read_orca_sessions(db_path=link, now=self.now, trust_root=self.base)
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+
+    def test_fifo_db_is_refused_without_wedging(self):
+        fifo = os.path.join(self.base, "fifo.db")
+        os.mkfifo(fifo)
+        ok, cards = ac.read_orca_sessions(db_path=fifo, now=self.now, trust_root=self.base)
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+
+    def test_group_writable_db_is_refused(self):
+        conn = _create_orca_db(self.db_path)
+        conn.close()
+        os.chmod(self.db_path, 0o666)
+        ok, cards = self.read()
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+
+    def test_db_owned_by_another_uid_is_refused(self):
+        conn = _create_orca_db(self.db_path)
+        conn.close()
+        ok, cards = ac.read_orca_sessions(
+            db_path=self.db_path, now=self.now, trust_root=self.base,
+            uid=os.getuid() + 1,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+
+    def test_leaf_owner_check_uses_the_injected_uid_only(self):
+        """Isolate the leaf guard: ancestors are trusted as the real uid.
+
+        The reader-wide check above can be satisfied by the ancestor walk too;
+        this pins the owner test on the opened DB descriptor itself, which is
+        the only check a same-uid-swapped leaf has to pass.
+        """
+        conn = _create_orca_db(self.db_path)
+        conn.close()
+        fd = os.open(self.db_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            with self.assertRaises(ac._OrcaRefused):
+                ac._orca_validate_fd(
+                    fd, os.path.realpath(self.base),
+                    os.getuid() + 1, (os.getuid(), 0),
+                )
+        finally:
+            os.close(fd)
+
+    def test_writable_ancestor_is_refused(self):
+        nested = os.path.join(self.base, "nested")
+        os.makedirs(nested, mode=0o777)
+        os.chmod(nested, 0o777)
+        target = os.path.join(nested, "agent-session-domain.db")
+        conn = _create_orca_db(target)
+        conn.close()
+        os.chmod(target, 0o600)
+        ok, cards = ac.read_orca_sessions(db_path=target, now=self.now, trust_root=self.base)
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+
+    def test_path_outside_trust_root_is_refused(self):
+        outside = tempfile.mkdtemp(prefix="orca-outside-", dir=self.home)
+        self.addCleanup(shutil.rmtree, outside, True)
+        target = os.path.join(outside, "agent-session-domain.db")
+        conn = _create_orca_db(target)
+        conn.close()
+        ok, cards = ac.read_orca_sessions(db_path=target, now=self.now, trust_root=self.base)
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+
+    def test_symlinked_orca_config_directory_is_refused(self):
+        """Every level is opened through its parent with O_NOFOLLOW.
+
+        The symlink target is INSIDE the trust root on purpose: containment
+        alone would accept it, so only O_NOFOLLOW at the directory open stops
+        the path from being redirected.
+        """
+        config = os.path.join(self.base, ".config")
+        os.makedirs(config, mode=0o700)
+        real_orca = os.path.join(self.base, "real-orca")
+        os.makedirs(real_orca, mode=0o700)
+        conn = _create_orca_db(os.path.join(real_orca, "agent-session-domain.db"))
+        conn.close()
+        os.symlink("../real-orca", os.path.join(config, "orca"))
+        ok, cards = ac.read_orca_sessions(now=self.now, trust_root=self.base)
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+
+    def test_symlinked_sidecar_outside_the_root_is_refused(self):
+        conn = _create_orca_db(self.db_path)
+        conn.close()
+        outside = os.path.join(self.base, "outside-wal")
+        with open(outside, "w") as f:
+            f.write("not a wal")
+        os.symlink(outside, self.db_path + "-wal")
+        ok, cards = self.read()
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+
+    def test_group_writable_sidecar_with_live_rows_is_refused(self):
+        """A valid but tamperable WAL must refuse the read, not be consulted.
+
+        The writer keeps an uncheckpointed row in the WAL; if the sidecar guard
+        is removed, SQLite happily reads that WAL and returns the row. The guard
+        is what turns a group-writable sidecar into a refusal.
+        """
+        writer = _create_orca_db(self.db_path)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                       ("s-wal", _record("s-wal", updated_ms=int(self.now * 1000) - 5000)))
+        _chat_state(writer, "s-wal")
+        writer.commit()
+        wal = self.db_path + "-wal"
+        try:
+            self.assertTrue(os.path.exists(wal), "fixture did not create a WAL")
+            os.chmod(wal, 0o666)
+            ok, cards = self.read()
+        finally:
+            writer.close()
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+
+    def test_uncheckpointed_wal_rows_are_visible(self):
+        """The reader must see the live WAL, so immutable=1 is forbidden."""
+        conn = _create_orca_db(self.db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-wal", _record("s-wal", updated_ms=int(self.now * 1000) - 5000)))
+        _chat_state(conn, "s-wal")
+        conn.commit()
+        try:
+            ok, cards = self.read()
+        finally:
+            conn.close()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-wal"])
+
+    def test_connection_uri_is_the_validated_descriptor_read_only(self):
+        conn = _create_orca_db(self.db_path)
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-fd", _record("s-fd", updated_ms=int(self.now * 1000) - 5000)))
+        _chat_state(conn, "s-fd")
+        conn.commit()
+        conn.close()
+        seen = []
+        real_connect = ac.sqlite3.connect
+
+        def capture(*args, **kwargs):
+            seen.append(args[0] if args else kwargs.get("database"))
+            return real_connect(*args, **kwargs)
+
+        with mock.patch.object(ac.sqlite3, "connect", side_effect=capture):
+            ok, _cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("/proc/self/fd/", seen[0])
+        self.assertIn("mode=ro", seen[0])
+        self.assertNotIn("immutable=1", seen[0])
+
+
+class TestOrcaMergeAndAncestorGuard(OrcaReaderCase):
+    def test_db_card_wins_when_cli_describes_the_same_worktree(self):
+        db_card = {
+            "pane_id": "orca:session:abc", "pid": 4242, "origin": "orca",
+            "origin_label": "Orca Session", "agent": "opencode", "agent_display": "OpenCode",
+            "status": "working", "title": "DB prompt", "detail": "Turn running",
+            "cwd": "~/repo/project", "repo": "project", "workspace": "Orca · project",
+            "tab": "Orca session", "pane_label": "git worktree", "focused": False,
+            "model": "", "session_path": "", "has_question": False,
+            "can_focus": False, "can_control": False,
+            "_workspace_path": "/home/alberto/repo/project",
+        }
+        term = {
+            "handle": "h1", "connected": True, "title": "OMP",
+            "worktreePath": "/home/alberto/repo/project", "branch": "main",
+            "lastOutputAt": 1,
+        }
+        with mock.patch.object(ac, "read_orca_sessions", return_value=(True, [dict(db_card)])), \
+             mock.patch.object(ac, "query_orca_terminals", return_value=[term]), \
+             mock.patch.object(ac, "find_latest_session_for_cwd", return_value=None), \
+             mock.patch.object(ac, "get_omp_default_model", return_value=""):
+            rows = ac.scan_orca_agents(set())
+        self.assertEqual([r["pane_id"] for r in rows], ["orca:session:abc"])
+        self.assertNotIn("_workspace_path", rows[0])
+
+    def test_terminal_only_session_is_kept_alongside_db_cards(self):
+        db_card = {
+            "pane_id": "orca:session:abc", "pid": 4242, "origin": "orca",
+            "origin_label": "Orca Session", "agent": "opencode", "agent_display": "OpenCode",
+            "status": "idle", "title": "DB prompt", "detail": "Ready for prompt",
+            "cwd": "", "repo": "", "workspace": "Orca · folder", "tab": "Orca session",
+            "pane_label": "folder", "focused": False, "model": "", "session_path": "",
+            "has_question": False, "can_focus": False, "can_control": False,
+            "_workspace_path": "",
+        }
+        term = {
+            "handle": "h2", "connected": True, "title": "OMP",
+            "worktreePath": "/home/alberto/repo/terminal-only", "branch": "main",
+            "lastOutputAt": 1,
+        }
+        with mock.patch.object(ac, "read_orca_sessions", return_value=(True, [dict(db_card)])), \
+             mock.patch.object(ac, "query_orca_terminals", return_value=[term]), \
+             mock.patch.object(ac, "find_latest_session_for_cwd", return_value=None), \
+             mock.patch.object(ac, "get_omp_default_model", return_value=""):
+            rows = ac.scan_orca_agents(set())
+        self.assertEqual([r["pane_id"] for r in rows],
+                         ["orca:session:abc", "orca:term:h2"])
+        self.assertFalse(rows[1]["can_focus"])
+        self.assertFalse(rows[1]["can_control"])
+
+    def _orca_process_fixture(self):
+        orca_main = {"pid": 100, "ppid": 1, "cmd": "/opt/stably-orca/orca-ide",
+                     "argv": ["/opt/stably-orca/orca-ide"], "cwd": "/home/alberto", "state": "S"}
+        orca_host = {"pid": 101, "ppid": 100, "cmd": "/opt/stably-orca/resources/bin/orca-provider-exec",
+                     "argv": ["/opt/stably-orca/resources/bin/orca-provider-exec"], "cwd": "/home/alberto", "state": "S"}
+        pi = {"pid": 102, "ppid": 101, "cmd": "/home/alberto/.local/bin/pi --mode rpc",
+              "argv": ["/home/alberto/.local/bin/pi", "--mode", "rpc"],
+              "cwd": "/home/alberto/repo/orca-native", "state": "S"}
+        ghostty = {"pid": 200, "ppid": 1, "cmd": "/usr/bin/ghostty",
+                   "argv": ["/usr/bin/ghostty"], "cwd": "/home/alberto", "state": "S"}
+        claude = {"pid": 201, "ppid": 200, "cmd": "/usr/bin/claude",
+                  "argv": ["/usr/bin/claude"], "cwd": "/home/alberto/repo/other", "state": "S"}
+        procs = {100: orca_main, 101: orca_host, 102: pi, 200: ghostty, 201: claude}
+
+        def ancestors(pid):
+            out, cur = [], procs[int(pid)]["ppid"]
+            while cur in procs:
+                out.append(procs[cur])
+                cur = procs[cur]["ppid"]
+            return out
+
+        clients = [
+            {"address": "0x111", "class": "orca", "pid": 100,
+             "workspace": {"id": 1, "name": "1"}, "title": "Orca"},
+            {"address": "0x222", "class": "com.mitchellh.ghostty", "pid": 200,
+             "workspace": {"id": 2, "name": "2"}, "title": "Ghostty"},
+        ]
+        return procs, ancestors, clients
+
+    def test_acp_process_under_orca_never_becomes_a_generic_terminal_card(self):
+        procs, ancestors, clients = self._orca_process_fixture()
+        old = ac._ORCA_DB_READABLE
+        ac._ORCA_DB_READABLE = False
+        self.addCleanup(setattr, ac, "_ORCA_DB_READABLE", old)
+        with mock.patch.object(ac.glob, "glob",
+                               side_effect=lambda pat: [f"/proc/{p}" for p in procs]
+                               if pat == "/proc/[0-9]*" else []), \
+             mock.patch.object(ac, "get_process_info", side_effect=lambda pid: procs[int(pid)]), \
+             mock.patch.object(ac, "get_process_ancestors", side_effect=ancestors), \
+             mock.patch.object(ac, "get_hypr_clients", return_value=clients), \
+             mock.patch.object(ac, "read_claude_hook_status", return_value=None), \
+             mock.patch.object(ac, "find_session_for_process", return_value=None):
+            rows = ac.scan_standalone_agents([], set(), set())
+        orca_rows = [r for r in rows if r["pid"] == 102]
+        self.assertEqual(len(orca_rows), 1, rows)
+        self.assertEqual(orca_rows[0]["pane_id"], "orca:proc:102")
+        self.assertEqual(orca_rows[0]["origin"], "orca")
+        self.assertFalse(orca_rows[0]["can_focus"])
+        self.assertFalse(orca_rows[0]["can_control"])
+        # The unrelated terminal agent is untouched.
+        self.assertTrue(any(r["pid"] == 201 and r["origin"] == "terminal" for r in rows), rows)
+
+    def test_orca_process_is_dropped_when_the_db_card_set_is_authoritative(self):
+        procs, ancestors, clients = self._orca_process_fixture()
+        old = ac._ORCA_DB_READABLE
+        ac._ORCA_DB_READABLE = True
+        self.addCleanup(setattr, ac, "_ORCA_DB_READABLE", old)
+        with mock.patch.object(ac.glob, "glob",
+                               side_effect=lambda pat: [f"/proc/{p}" for p in procs]
+                               if pat == "/proc/[0-9]*" else []), \
+             mock.patch.object(ac, "get_process_info", side_effect=lambda pid: procs[int(pid)]), \
+             mock.patch.object(ac, "get_process_ancestors", side_effect=ancestors), \
+             mock.patch.object(ac, "get_hypr_clients", return_value=clients), \
+             mock.patch.object(ac, "read_claude_hook_status", return_value=None), \
+             mock.patch.object(ac, "find_session_for_process", return_value=None):
+            rows = ac.scan_standalone_agents([], set(), set())
+        self.assertFalse(any(r["pid"] == 102 for r in rows), rows)
+
+
+class TestOrcaControlRefusals(unittest.TestCase):
+    def test_orca_focus_and_kill_refuse_without_touching_a_socket(self):
+        calls = []
+
+        def fake_socket(*args, **kwargs):
+            calls.append((args, kwargs))
+            return {"result": {}}
+
+        with mock.patch.object(ac, "query_herdr_socket", side_effect=fake_socket), \
+             mock.patch.object(ac, "get_hypr_clients", return_value=[]), \
+             mock.patch.object(ac, "get_hypr_env", return_value={}), \
+             mock.patch.object(ac.socket, "socket", side_effect=AssertionError("socket used")):
+            for target in ("orca:session:abc", "orca:term:1", "orca:proc:42"):
+                focus = ac.focus_pane(target)
+                kill = ac.kill_target(target)
+                self.assertFalse(focus["ok"], focus)
+                self.assertFalse(kill["ok"], kill)
+                self.assertFalse(kill.get("signalled"), kill)
+        self.assertEqual(calls, [])
+
+    def test_herdr_pane_kill_is_unaffected(self):
+        calls = []
+
+        def fake_socket(method, params=None, **kwargs):
+            calls.append((method, params))
+            return {"result": {"closed": True}}
+
+        with mock.patch.object(ac, "query_herdr_socket", side_effect=fake_socket), \
+             mock.patch.object(ac, "get_hypr_env", return_value={}):
+            res = ac.kill_target("herdr:default|w1:p5")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(calls, [("pane.close", {"pane_id": "w1:p5"})])
+
+    def test_herdr_focus_is_unaffected(self):
+        win = {"address": "0xabc", "class": "foot", "title": "herdr", "workspace": {"id": 1}}
+        with mock.patch.object(ac, "get_hypr_clients", return_value=[win]), \
+             mock.patch.object(ac, "herdr_socket_for_session", return_value="/nonexistent"), \
+             mock.patch.object(ac, "focus_hypr_window") as focus_mock:
+            res = ac.focus_pane("herdr:default|w1:p5")
+        self.assertTrue(res["ok"], res)
+        focus_mock.assert_called_once_with(win)
+
+
+class TestOrcaProcessClassification(unittest.TestCase):
+    def test_orca_process_detection(self):
+        self.assertTrue(ac.is_orca_process("/opt/stably-orca/orca-ide --disable-features=Vulkan"))
+        self.assertTrue(ac.is_orca_process(
+            "/opt/stably-orca/resources/bin/orca-provider-exec --cli-input-fd7 1000 3000"))
+        self.assertTrue(ac.is_orca_process(
+            "/opt/stably-orca/orca-ide /opt/stably-orca/resources/app.asar.unpacked/out/main/daemon-entry.js"))
+        self.assertFalse(ac.is_orca_process("/usr/bin/ghostty -e orca"))
+        self.assertFalse(ac.is_orca_process("/usr/bin/git log --grep orca"))
+        self.assertFalse(ac.is_orca_process("/home/alberto/.local/bin/pi --mode rpc"))
+
+
+if __name__ == "__main__":
+    unittest.main()
