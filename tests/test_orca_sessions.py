@@ -41,23 +41,41 @@ def _load_agent_ctl():
 
 ac = _load_agent_ctl()
 
+# The production reader anchors at `trust_root` for files BELOW the root, but
+# its root fd is checked with `_chain_trusted(root, ..., root)`, which starts at
+# the root's PARENT and walks to `/`. A tmp fixture's `/tmp` ancestor is
+# world-writable and correctly fails that walk. Anchor the test module's chain
+# at the fixture root itself (the same pattern the credential-confinement suite
+# uses): the root's own owner/mode are still checked, and every level below it
+# goes through the real chain walk. Production is untouched.
+_real_chain_trusted = ac._chain_trusted
 
-def _private_home_or_skip() -> str:
-    """A writable $HOME owned by this uid, or a loud host-capability skip."""
-    home = os.path.expanduser("~")
+
+def _fixture_chain_trusted(path, ancestor_uids, trust_root):
+    if path == trust_root:
+        return ac._trusted_dir(path, ancestor_uids)
+    return _real_chain_trusted(path, ancestor_uids, trust_root)
+
+
+ac._chain_trusted = _fixture_chain_trusted
+
+
+def _fixture_home() -> str:
+    """A writable 0700 fixture home under the system temp area.
+
+    The reader anchors its trust walk at the caller-supplied ``trust_root``, so
+    a temp fixture under a world-writable ``/tmp`` is legitimate: the 0700
+    fixture is the anchor and nothing above it is trusted. That is what lets
+    this suite actually run in a sandbox with a read-only or foreign-owned real
+    ``$HOME`` instead of skipping its trust tests there. The real profile is
+    never read or written.
+    """
     try:
-        st = os.stat(home)
-    except OSError as exc:
-        raise unittest.SkipTest(
-            f"Orca trust tests need a writable private $HOME; cannot stat {home!r}: {exc}")
-    if st.st_uid != os.getuid():
-        raise unittest.SkipTest(
-            "Orca trust tests need a $HOME owned by this uid; "
-            f"{home!r} is uid {st.st_uid}, current uid {os.getuid()}")
-    if not os.access(home, os.W_OK | os.X_OK):
-        raise unittest.SkipTest(
-            "Orca trust tests create a 0700 fixture under $HOME and walk its ancestors; "
-            f"{home!r} is not writable")
+        home = tempfile.mkdtemp(prefix="orca-agent-home-")
+    except OSError:
+        # A sandbox can make /tmp unwritable; the checkout itself is writable.
+        home = tempfile.mkdtemp(prefix=".orca-agent-home-", dir=ROOT)
+    os.chmod(home, 0o700)
     return home
 
 
@@ -158,10 +176,11 @@ def _chat_state(conn, session_id, workspace_id="ws", activity=1796133590000):
 
 class OrcaReaderCase(unittest.TestCase):
     def setUp(self):
-        self.home = _private_home_or_skip()
-        self.base = tempfile.mkdtemp(prefix="orca-agent-test-", dir=self.home)
+        self.home = _fixture_home()
+        self.base = os.path.join(self.home, "home")
+        os.makedirs(self.base, mode=0o700)
         os.chmod(self.base, 0o700)
-        self.addCleanup(shutil.rmtree, self.base, True)
+        self.addCleanup(shutil.rmtree, self.home, True)
         self.db_path = os.path.join(self.base, "agent-session-domain.db")
         self.now = 1796133600.0
 
@@ -214,8 +233,9 @@ class TestOrcaStateMapping(OrcaReaderCase):
 
         self.assertEqual(by_id["orca:session:s-running"]["status"], "working")
         self.assertEqual(by_id["orca:session:s-approval"]["status"], "waiting")
-        self.assertTrue(by_id["orca:session:s-approval"]["has_question"])
+        self.assertFalse(by_id["orca:session:s-approval"]["has_question"])
         self.assertEqual(by_id["orca:session:s-question"]["status"], "waiting")
+        self.assertTrue(by_id["orca:session:s-question"]["has_question"])
         self.assertEqual(by_id["orca:session:s-failure"]["status"], "error")
         self.assertEqual(by_id["orca:session:s-cancel"]["status"], "error")
         self.assertEqual(by_id["orca:session:s-done"]["status"], "completed")
@@ -325,6 +345,72 @@ class TestOrcaStateMapping(OrcaReaderCase):
         self.assertNotIn("stale settled", live["title"])
         self.assertNotIn("hidden prompt", live["title"])
         self.assertLessEqual(len(live["title"]), ac.MAX_PROMPT_CHARS)
+
+    def test_large_last_prompt_does_not_drop_the_session(self):
+        """Class 10: a pasted prompt over the old 4 MiB substr cap must survive.
+
+        The old reader selected a 4 MiB substr of record_json and dropped the
+        session when the truncated JSON failed to parse. Projecting the fields
+        with json_extract keeps the card and caps only the prompt text.
+        """
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        big_prompt = "pasted " + ("x" * (4 * 1024 * 1024 + 200))
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-big", _record("s-big", updated_ms=now_ms, last_state="settled",
+                                       outcome="success", prompt=big_prompt)))
+        _chat_state(conn, "s-big")
+        conn.commit()
+        conn.close()
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-big"])
+        self.assertTrue(cards[0]["title"].startswith("pasted"), cards[0]["title"])
+        self.assertLessEqual(len(cards[0]["title"]), ac.MAX_PROMPT_CHARS)
+
+    def test_malformed_record_is_counted_as_degraded_not_silently_dropped(self):
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-valid", _record("s-valid", updated_ms=now_ms)))
+        _chat_state(conn, "s-valid")
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-bad", "{not valid json"))
+        conn.commit()
+        conn.close()
+        old = ac._ORCA_DB_SKIPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-valid"])
+        self.assertEqual(ac._ORCA_DB_SKIPPED, 1)
+        # A clean read clears the degraded count rather than carrying it over.
+        conn = _create_orca_db(os.path.join(self.base, "clean.db"))
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-clean", _record("s-clean", updated_ms=now_ms)))
+        _chat_state(conn, "s-clean")
+        conn.commit()
+        conn.close()
+        ok, _cards = ac.read_orca_sessions(
+            db_path=os.path.join(self.base, "clean.db"), now=self.now, trust_root=self.base)
+        self.assertTrue(ok)
+        self.assertEqual(ac._ORCA_DB_SKIPPED, 0)
+
+    def test_snapshot_carries_the_orca_skipped_count(self):
+        old = ac._ORCA_DB_SKIPPED
+        ac._ORCA_DB_SKIPPED = 3
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old)
+        with mock.patch.object(ac, "get_herdr_server_pids", return_value=[]), \
+             mock.patch.object(ac, "herdr_session_sockets", return_value=[]), \
+             mock.patch.object(ac, "herdr_core_sockets", return_value=[]), \
+             mock.patch.object(ac, "herdr_machine_list", return_value=[]), \
+             mock.patch.object(ac, "scan_orca_agents", return_value=[]), \
+             mock.patch.object(ac, "scan_standalone_agents", return_value=[]), \
+             mock.patch.object(ac, "_collect_peer_cards", return_value=([], [])), \
+             mock.patch.object(ac, "read_hermes_registry", return_value=[]), \
+             mock.patch.object(ac, "query_orca_terminals", return_value=[]):
+            data = ac.fetch_all_agents()
+        self.assertEqual(data["orca_skipped_records"], 3)
 
 
 class TestOrcaReaderConfinement(OrcaReaderCase):
@@ -566,6 +652,43 @@ class TestOrcaMergeAndAncestorGuard(OrcaReaderCase):
                          ["orca:session:abc", "orca:term:h2"])
         self.assertFalse(rows[1]["can_focus"])
         self.assertFalse(rows[1]["can_control"])
+
+    def test_folder_workspace_prefix_dedupes_against_the_roster(self):
+        """A `folder:<uuid>` record has no path half; the id PREFIX must join.
+
+        This is the exact live shape that used to double: 10 of 58 records are
+        folder workspaces, so path-only dedupe matched none of them and the
+        roster emitted a second card for the same session.
+        """
+        folder_id = "folder:1743ecbf-48b5-47a6-aee8-e875238d95d0"
+        conn = _create_orca_db(self.db_path)
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-folder", _record(
+                         "s-folder", workspace=folder_id, workspace_kind="folder",
+                         updated_ms=int(self.now * 1000) - 5000)))
+        _chat_state(conn, "s-folder", workspace_id=folder_id)
+        conn.commit()
+        conn.close()
+
+        term = {
+            "handle": "h3", "connected": True, "title": "OMP",
+            # The CLI emits the same workspace id with a path half.
+            "worktreeId": folder_id + "::/home/alberto/repo/folder-session",
+            "worktreePath": "/home/alberto/repo/folder-session",
+            "branch": "main", "lastOutputAt": 1,
+        }
+        real_reader = ac.read_orca_sessions
+
+        def read_fixture():
+            return real_reader(db_path=self.db_path, now=self.now, trust_root=self.base)
+
+        with mock.patch.object(ac, "read_orca_sessions", side_effect=read_fixture), \
+             mock.patch.object(ac, "query_orca_terminals", return_value=[term]), \
+             mock.patch.object(ac, "find_latest_session_for_cwd", return_value=None), \
+             mock.patch.object(ac, "get_omp_default_model", return_value=""):
+            rows = ac.scan_orca_agents(set())
+        self.assertEqual([r["pane_id"] for r in rows], ["orca:session:s-folder"])
+        self.assertFalse(any(r["pane_id"].startswith("orca:term:") for r in rows), rows)
 
     def _orca_process_fixture(self):
         orca_main = {"pid": 100, "ppid": 1, "cmd": "/opt/stably-orca/orca-ide",

@@ -105,7 +105,6 @@ ORCA_RECENT_ACTIVE_SEC = 1800     # live lease OR updatedAt within this window
 ORCA_RECENT_COMPLETED_SEC = 1800  # settled+success stays completed this long
 ORCA_MAX_CANDIDATES = 64          # records considered per read (ordered)
 ORCA_MAX_CARDS = 32               # cards emitted per read, like T3
-ORCA_MAX_ROW_BYTES = 4 * 1024 * 1024   # one record_json cap before JSON parse
 ORCA_MAX_PROMPT_BYTES = 256 * 1024     # one prompt payload cap before JSON parse
 ORCA_QUERY_STEP_BUDGET = 1000     # VM instructions between deadline checks
 ORCA_QUERY_SECONDS = 4.0          # wall clock allowed for the whole read
@@ -3573,6 +3572,10 @@ _ORCA_CACHE_TTL = 5.0  # seconds; keeps repeated fetch cycles cheap
 # Orca window is dropped. When the DB is unreadable it becomes an inert Orca
 # process card instead of a generic terminal card (mirrors the T3 fallback).
 _ORCA_DB_READABLE = False
+# Rows the Orca reader could not represent this tick (invalid JSON or an
+# unusable identity). Surfaced in the status snapshot so a degraded read is
+# visible instead of silently rendering fewer cards.
+_ORCA_DB_SKIPPED = 0
 
 # Map an Orca terminal to a known agent type from its cleaned title. Titles
 # like "Hermes", "OMP" or "Pi" are set by Orca's own tab-title detection.
@@ -4657,10 +4660,14 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
 
     orca_agents: List[Dict[str, Any]] = []
     db_workspace_paths: Set[str] = set()
+    db_workspace_prefixes: Set[str] = set()
     for card in db_cards:
         ws_path = str(card.pop("_workspace_path", "") or "")
         if ws_path:
             db_workspace_paths.add(ws_path)
+        ws_prefix = str(card.pop("_workspace_prefix", "") or "")
+        if ws_prefix:
+            db_workspace_prefixes.add(ws_prefix)
         orca_agents.append(card)
 
     for term in query_orca_terminals():
@@ -4678,9 +4685,16 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
 
             cwd = str(term.get("worktreePath") or "")
             # The DB card is authoritative when both sources describe the same
-            # worktree. There is no handle<->session id, so a path match is the
-            # only safe join; without it the DB card and the terminal card would
-            # double every session that has both.
+            # workspace. There is no handle<->session id, so the workspace-id
+            # prefix (`<repo-id>` or `folder:<uuid>`) is the join key: it is
+            # populated for BOTH workspace kinds, unlike the path half. The
+            # path check remains as a second signal for older rosters.
+            term_workspace_id = str(term.get("worktreeId") or term.get("workspaceId") or "")
+            term_workspace_prefix = term_workspace_id.split("::", 1)[0].strip()
+            if (db_readable
+                    and term_workspace_prefix
+                    and term_workspace_prefix in db_workspace_prefixes):
+                continue
             if db_readable and cwd and os.path.normpath(cwd) in db_workspace_paths:
                 continue
             repo_name = os.path.basename(cwd.rstrip("/")) if cwd else ""
@@ -5583,6 +5597,8 @@ def read_orca_sessions(
     """
     own = os.getuid() if uid is None else uid
     trusted_uids: Sequence[int] = (own, 0)
+    global _ORCA_DB_SKIPPED
+    _ORCA_DB_SKIPPED = 0
     held = _orca_hold_db_dir(db_path, trust_root, own, trusted_uids)
     if held is None:
         return False, []
@@ -5633,33 +5649,78 @@ def read_orca_sessions(
         now_ms = int(now_ts * 1000)
         cutoff_ms = now_ms - ORCA_RECENT_ACTIVE_SEC * 1000
         # Bounded live slice: a live lease OR a recent update, newest first.
-        # UpdatedAt is inside the record, so this is a JSON extract over one
-        # small table (57 rows on the reference install).
+        # Select ONLY the fields the card needs. Pulling the whole record_json
+        # through a 4 MiB substr made a large pasted lastTurn.prompt silently
+        # drop the session when the truncated JSON failed to parse; json_extract
+        # projects the fields and caps the one unbounded string at the SQL layer.
         candidate_rows = cur.execute(
-            "SELECT session_id, substr(record_json, 1, ?) AS record_json "
+            "SELECT session_id, "
+            "  json_extract(record_json, '$.sessionId') AS record_session_id, "
+            "  json_extract(record_json, '$.provider') AS provider, "
+            "  json_extract(record_json, '$.location.workspaceId') AS workspace_id, "
+            "  json_extract(record_json, '$.location.workspaceKind') AS workspace_kind, "
+            "  COALESCE(json_extract(record_json, '$.updatedAt'), 0) AS updated_ms, "
+            "  json_extract(record_json, '$.lastTurn.state') AS last_state, "
+            "  json_extract(record_json, '$.lastTurn.at') AS last_turn_at, "
+            "  json_extract(record_json, '$.lastTurn.outcome') AS last_outcome, "
+            "  substr(COALESCE(json_extract(record_json, '$.lastTurn.prompt'), ''), 1, ?) "
+            "      AS last_prompt, "
+            "  json_extract(record_json, '$.options.model') AS model, "
+            "  json_extract(record_json, '$.lease.claimStatus') AS claim_status, "
+            "  json_extract(record_json, '$.lease.ownerProcess.pid') AS owner_pid "
             "FROM agent_session_records "
             "WHERE json_valid(record_json) "
             "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
             "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) "
             "ORDER BY COALESCE(json_extract(record_json, '$.updatedAt'), 0) DESC "
             "LIMIT ?;",
-            (ORCA_MAX_ROW_BYTES, cutoff_ms, ORCA_MAX_CANDIDATES),
+            (ORCA_MAX_PROMPT_BYTES, cutoff_ms, ORCA_MAX_CANDIDATES),
         ).fetchall()
+
+        # A malformed record is not readable for any field; count it so the
+        # snapshot can show a degraded read instead of a quietly missing card.
+        try:
+            skipped_records = int(cur.execute(
+                "SELECT COUNT(*) FROM agent_session_records WHERE NOT json_valid(record_json);"
+            ).fetchone()[0] or 0)
+        except Exception:
+            skipped_records = 0
 
         candidates: List[Dict[str, Any]] = []
         seen_ids: Set[str] = set()
         for row in candidate_rows:
-            record = _safe_json_dict(row["record_json"])
             row_session_id = str(row["session_id"] or "").strip()
-            record_session_id = str(record.get("sessionId") or "").strip()
+            record_session_id = str(row["record_session_id"] or "").strip()
             # Identity is the record's own session_id, never a re-derived or
             # name-based key. The row key is only a fallback for an old record
             # that predates the embedded id.
             session_id = record_session_id or row_session_id
-            if not session_id or session_id in seen_ids or not record:
+            if not session_id or session_id in seen_ids:
+                skipped_records += 1
                 continue
             seen_ids.add(session_id)
+            record = {
+                "sessionId": record_session_id or row_session_id,
+                "provider": row["provider"],
+                "location": {
+                    "workspaceId": row["workspace_id"],
+                    "workspaceKind": row["workspace_kind"],
+                },
+                "updatedAt": row["updated_ms"],
+                "lastTurn": {
+                    "state": row["last_state"],
+                    "at": row["last_turn_at"],
+                    "outcome": row["last_outcome"],
+                    "prompt": row["last_prompt"] or "",
+                },
+                "options": ({"model": row["model"]} if row["model"] is not None else {}),
+                "lease": {
+                    "claimStatus": row["claim_status"],
+                    "ownerProcess": {"pid": row["owner_pid"]},
+                },
+            }
             candidates.append({"session_id": session_id, "record": record})
+        _ORCA_DB_SKIPPED = skipped_records
         if not candidates:
             return True, []
 
@@ -5741,7 +5802,9 @@ def read_orca_sessions(
                     detail = "Live work" if live_work and not running_turn else "Turn running"
                 elif pending_item:
                     status = "waiting"
-                    has_question = True
+                    # Only a real question row carries the question affordance;
+                    # an approval row says "Waiting for approval" in detail.
+                    has_question = pending_question
                     detail = ("Waiting for approval" if pending_approval
                               else "Waiting for input" if pending_question
                               else "Waiting for input")
@@ -5829,6 +5892,11 @@ def read_orca_sessions(
                     "can_focus": False,
                     "can_control": False,
                     "_workspace_path": os.path.normpath(worktree_path) if worktree_path else "",
+                    # The join key that works for BOTH workspace kinds: the
+                    # `<repo-id>` / `folder:<uuid>` prefix before `::`. A
+                    # folder record has no path half, so path-only dedupe used
+                    # to miss it and let the terminal roster emit a second card.
+                    "_workspace_prefix": workspace_id.split("::", 1)[0],
                 })
                 if len(cards) >= ORCA_MAX_CARDS:
                     break
@@ -7273,6 +7341,7 @@ def fetch_all_agents() -> Dict[str, Any]:
         ),
         "hermes_peers": peer_status,
         "orca_connected": bool(query_orca_terminals()),
+        "orca_skipped_records": _ORCA_DB_SKIPPED,
         "summary": {
             "total": total,
             "working": working_count,
@@ -8486,6 +8555,7 @@ def dump_status_json(data: Dict[str, Any]) -> str:
             if isinstance(row, dict)
         ],
         "orca_connected": bool(payload.get("orca_connected", False)),
+        "orca_skipped_records": _bounded_number(payload.get("orca_skipped_records") or 0),
         "summary": counts,
         "agents": [],
         "workspaces": [],

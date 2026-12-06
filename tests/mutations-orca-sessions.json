@@ -117,5 +117,26 @@
     "find": "    if target_id.startswith(\"orca:\"):\n        # Never forward an Orca target to a Herdr socket: the id belongs to a\n",
     "replace": "    if target_id.startswith(\"__never_orca__:\"):\n        # Never forward an Orca target to a Herdr socket: the id belongs to a\n",
     "test": "tests.test_orca_sessions.TestOrcaControlRefusals.test_orca_focus_and_kill_refuse_without_touching_a_socket"
+  },
+  {
+    "name": "folder workspace id prefix dedupes against the roster",
+    "file": "agent_ctl.py",
+    "find": "            if (db_readable\n                    and term_workspace_prefix\n                    and term_workspace_prefix in db_workspace_prefixes):\n                continue\n",
+    "replace": "            if False:\n                continue\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_folder_workspace_prefix_dedupes_against_the_roster"
+  },
+  {
+    "name": "an approval row does not claim the question affordance",
+    "file": "agent_ctl.py",
+    "find": "                    has_question = pending_question\n",
+    "replace": "                    has_question = True\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_running_approval_question_error_completed_and_open_is_not_waiting"
+  },
+  {
+    "name": "skipped record count is carried, not zeroed",
+    "file": "agent_ctl.py",
+    "find": "        _ORCA_DB_SKIPPED = skipped_records\n",
+    "replace": "        _ORCA_DB_SKIPPED = 0\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_malformed_record_is_counted_as_degraded_not_silently_dropped"
   }
 ]
