@@ -843,7 +843,7 @@ Panel {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: modelData.can_control === false ? Qt.ArrowCursor : Qt.PointingHandCursor
-                    onClicked: if (modelData.can_control !== false) root.killTarget(modelData.pane_id)
+                    onClicked: if (modelData.can_control !== false) root.killTarget(modelData.kill_id || modelData.pane_id)
                   }
                 }
               }

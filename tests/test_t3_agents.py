@@ -1567,7 +1567,11 @@ class TestT3ProcessAndControl(unittest.TestCase):
              mock.patch.object(ac, "read_t3_agents", return_value=(True, [t3_card])):
             rows = ac.scan_standalone_agents([], set(), set())
 
-        self.assertEqual([r["pane_id"] for r in rows], ["terminal:addr:0x222", "t3:thread-1"])
+        # The terminal card now carries its own process identity (pid + start
+        # time) so Stop can never fall back to the shared Ghostty window.
+        self.assertRegex(rows[0]["pane_id"], r"^terminal:session:201:\d+:0x222$")
+        self.assertEqual(rows[0]["pid"], 201)
+        self.assertEqual([r["pane_id"] for r in rows[1:]], ["t3:thread-1"])
         self.assertEqual(rows[1]["status"], "working")
 
     def test_fallback_t3_cards_are_not_killable_or_duplicated(self):

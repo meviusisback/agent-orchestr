@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Stop must target the agent's own process identity, not its terminal GUI.
+
+Regression for the marketplace verifier block on [Verify] #16523
+(HANCORE-linux, Medium) at 1.1.10: standalone terminal cards were keyed by a
+Hyprland window address and Stop walked every descendant of that window's
+process. Terminals can share one GUI process across separate windows, so one
+card's Stop could SIGTERM unrelated agent sessions.
+
+Every test is hermetic: /proc is a fake table, Hyprland is a fake client list,
+and os.kill is recorded instead of delivered.
+
+Run:  python3 tests/test_kill_target_identity.py
+"""
+
+import importlib.util
+import os
+import signal
+import sys
+import types
+import unittest
+from unittest import mock
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _load_agent_ctl():
+    """Load agent_ctl.py from source (never a stale pyc)."""
+    path = os.path.join(REPO_ROOT, "agent_ctl.py")
+    module = types.ModuleType("agent_ctl_identity_under_test")
+    module.__file__ = path
+    with open(path, encoding="utf-8") as f:
+        code = compile(f.read(), path, "exec")
+    exec(code, module.__dict__)
+    return module
+
+
+ac = _load_agent_ctl()
+
+TERM_PID = 500
+
+
+class FakeProcTable:
+    """Minimal /proc: pid -> (state, ppid, starttime, cmd)."""
+
+    def __init__(self, entries):
+        self.entries = dict(entries)
+
+    def stat_fields(self, pid):
+        entry = self.entries.get(int(pid))
+        if entry is None:
+            return None
+        state, ppid, starttime, _cmd = entry
+        fields = [b""] * 20
+        fields[0] = state.encode()
+        fields[1] = str(ppid).encode()
+        fields[19] = str(starttime).encode()
+        return fields
+
+    def info(self, pid):
+        entry = self.entries.get(int(pid))
+        if entry is None:
+            return None
+        state, ppid, _starttime, cmd = entry
+        argv = cmd.split(" ")
+        return {"pid": int(pid), "ppid": ppid, "state": state,
+                "cmd": cmd, "argv": argv, "cwd": "/tmp"}
+
+    def glob(self, pattern):
+        if pattern != "/proc/[0-9]*":
+            return []
+        return [f"/proc/{pid}" for pid in sorted(self.entries)]
+
+
+class IdentityCase(unittest.TestCase):
+    def setUp(self):
+        # Two agent sessions (201, 202) under ONE terminal GUI process (500),
+        # in two different windows. 201 owns a child (301) and grandchild (401).
+        # 900 is an unrelated agent outside the tree.
+        self.procs = FakeProcTable({
+            TERM_PID: ("S", 1, 10, "ghostty"),
+            201: ("S", TERM_PID, 111, "claude"),
+            301: ("S", 201, 112, "bash helper"),
+            401: ("S", 301, 113, "node tool"),
+            202: ("S", TERM_PID, 222, "claude"),
+            900: ("S", 1, 333, "claude"),
+        })
+        self.clients = [
+            {"address": "0xaaa", "pid": TERM_PID, "class": "com.mitchellh.ghostty"},
+            {"address": "0xbbb", "pid": TERM_PID, "class": "com.mitchellh.ghostty"},
+        ]
+        self.signalled = []
+        self.closed = []
+
+        def fake_kill(pid, sig):
+            self.assertEqual(sig, signal.SIGTERM)
+            self.signalled.append(pid)
+
+        def fake_close(addr, env=None):
+            self.closed.append(addr)
+            return True
+
+        patches = [
+            mock.patch.object(ac, "_proc_stat_fields", self.procs.stat_fields),
+            mock.patch.object(ac, "get_process_info", self.procs.info),
+            mock.patch.object(ac.glob, "glob", self.procs.glob),
+            mock.patch.object(ac, "get_hypr_env", lambda: {}),
+            mock.patch.object(ac, "get_hypr_clients", lambda: self.clients),
+            mock.patch.object(ac, "close_hypr_window", fake_close),
+            mock.patch.object(ac.os, "kill", fake_kill),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def target(self, pid, starttime, addr=""):
+        return ac.encode_terminal_session_id(pid, starttime, addr)
+
+
+class TwoSessionsShareOneGui(IdentityCase):
+    def test_stop_one_leaves_the_other_sessions_processes_alive(self):
+        res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["root_pid"], 201)
+        self.assertEqual(set(self.signalled), {201, 301, 401})
+        self.assertNotIn(202, self.signalled)
+        self.assertNotIn(900, self.signalled)
+        self.assertEqual(self.closed, ["0xaaa"])
+
+    def test_stop_never_walks_the_shared_gui_process(self):
+        # If the identity path ever falls back to the terminal GUI, this fails.
+        with mock.patch.object(ac, "agent_pids_in_window",
+                               side_effect=AssertionError("GUI walk used for Stop")):
+            res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn(202, self.signalled)
+
+
+class StaleIdentityRefusals(IdentityCase):
+    def test_reused_pid_with_a_different_start_time_is_refused(self):
+        self.procs.entries[201] = ("S", TERM_PID, 999, "claude")
+        res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "identity-mismatch")
+        self.assertIn("start time", res["error"])
+        self.assertEqual(self.signalled, [])
+        self.assertEqual(self.closed, [])
+
+    def test_gone_process_is_refused_not_wildcard_killed(self):
+        del self.procs.entries[201]
+        res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "session-gone")
+        self.assertEqual(self.signalled, [])
+        # The sibling under the same GUI must never be the fallback.
+        self.assertNotIn(202, self.signalled)
+
+    def test_missing_start_time_is_refused(self):
+        res = ac.kill_target(ac.encode_terminal_session_id(201, None, "0xaaa"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "invalid-identity")
+        self.assertEqual(self.signalled, [])
+
+    def test_malformed_identity_is_refused(self):
+        res = ac.kill_target("terminal:session:not-a-pid:111:0xaaa")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "invalid-identity")
+        self.assertEqual(self.signalled, [])
+
+
+class IdentityMatch(IdentityCase):
+    def test_a_different_pid_with_the_same_start_time_is_not_this_identity(self):
+        # Start times are ticks since boot and are not unique across processes.
+        # Only the recorded pid may be the target.
+        self.procs.entries[202] = ("S", TERM_PID, 111, "claude")
+        res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn(202, self.signalled)
+
+
+class ChildrenOfVerifiedPid(IdentityCase):
+    def test_children_are_stopped_and_nothing_outside_the_tree(self):
+        res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(set(res["killed_pids"]), {201, 301, 401})
+        self.assertNotIn(900, self.signalled)
+        self.assertNotIn(TERM_PID, self.signalled)
+        self.assertNotIn(202, self.signalled)
+
+
+class AmbiguousResolution(IdentityCase):
+    def test_two_candidates_matching_the_record_refuse(self):
+        with mock.patch.object(ac, "_identity_candidates", lambda pid, start: [pid, 202]):
+            res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "ambiguous-identity")
+        self.assertIn("ambiguous", res["error"].lower())
+        self.assertEqual(self.signalled, [])
+
+    def test_legacy_window_with_two_agents_refuses(self):
+        def fake_window_agents(win_pid):
+            return [201, 202] if win_pid == TERM_PID else []
+
+        with mock.patch.object(ac, "agent_pids_in_window", fake_window_agents):
+            res = ac.kill_target("terminal:addr:0xaaa")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "ambiguous-target")
+        self.assertEqual(self.signalled, [])
+
+    def test_identity_pointing_at_the_terminal_gui_is_refused(self):
+        # A crafted/stale record must not turn the shared GUI into the target.
+        res = ac.kill_target(self.target(TERM_PID, 10, "0xaaa"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "ambiguous-identity")
+        self.assertEqual(self.signalled, [])
+
+
+class DiscoveredRecordCarriesIdentity(IdentityCase):
+    def test_scan_records_pid_start_time_and_window(self):
+        claude = {
+            "pid": 201, "ppid": TERM_PID, "cmd": "/usr/bin/claude",
+            "argv": ["/usr/bin/claude"], "cwd": "/tmp/repo", "state": "S",
+        }
+        procs = {201: claude}
+        clients = [{"address": "0xaaa", "pid": TERM_PID, "class": "com.mitchellh.ghostty",
+                    "workspace": {"id": 1, "name": "1"}, "title": "Ghostty"}]
+
+        def ancestors(pid):
+            return [self.procs.info(TERM_PID)] if int(pid) == 201 else []
+
+        with mock.patch.object(ac.glob, "glob",
+                               side_effect=lambda pat: [f"/proc/{p}" for p in procs]
+                               if pat == "/proc/[0-9]*" else []), \
+             mock.patch.object(ac, "get_process_info", lambda pid: procs.get(int(pid))), \
+             mock.patch.object(ac, "get_process_ancestors", side_effect=ancestors), \
+             mock.patch.object(ac, "get_hypr_clients", return_value=clients), \
+             mock.patch.object(ac, "read_claude_hook_status", return_value=None), \
+             mock.patch.object(ac, "find_session_for_process", return_value=None), \
+             mock.patch.object(ac, "match_hypr_client_for_terminal", return_value=clients[0]):
+            rows = ac.scan_standalone_agents([], set(), set())
+
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["pid"], 201)
+        self.assertEqual(row["process_starttime"], 111)
+        self.assertEqual(row["window_address"], "0xaaa")
+        self.assertEqual(row["terminal_pid"], TERM_PID)
+        self.assertEqual(row["kill_id"], row["pane_id"])
+        self.assertEqual(row["pane_id"], "terminal:session:201:111:0xaaa")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2 if "-v" in sys.argv else 1)
