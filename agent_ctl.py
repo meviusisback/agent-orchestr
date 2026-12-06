@@ -106,6 +106,7 @@ ORCA_RECENT_COMPLETED_SEC = 1800  # settled+success stays completed this long
 ORCA_MAX_CANDIDATES = 64          # records considered per read (ordered)
 ORCA_MAX_CARDS = 32               # cards emitted per read, like T3
 ORCA_MAX_RECORD_BYTES = 4 * 1024 * 1024  # whole record_json bound BEFORE json_extract
+ORCA_MAX_COUNT_ROWS = 512         # rows a diagnostic COUNT may scan per tick
 ORCA_MAX_PROMPT_BYTES = 256 * 1024     # one prompt payload cap before JSON parse
 ORCA_QUERY_STEP_BUDGET = 1000     # VM instructions between deadline checks
 ORCA_QUERY_SECONDS = 4.0          # wall clock allowed for the whole read
@@ -3577,6 +3578,9 @@ _ORCA_DB_READABLE = False
 # oversized record_json, unusable identity, or a cap overflow). A non-zero
 # count means cards may be missing, even though the read itself worked.
 _ORCA_DB_SKIPPED = 0
+# True when at least one diagnostic COUNT hit its row LIMIT, so the record
+# count is a lower bound ("at least N"), not an exact number.
+_ORCA_RECORD_COUNT_CAPPED = False
 # Non-empty only when the READ itself failed (untrusted/missing tables, budget,
 # query error, deadline). Kept separate from the record count so "nothing was
 # dropped" and "nothing was read" cannot be confused.
@@ -5630,6 +5634,19 @@ def _orca_name_present(parent_fd: int, name: str) -> bool:
         return True
 
 
+def _orca_bounded_count(cur: sqlite3.Cursor, sql: str, params: Tuple[Any, ...]) -> Tuple[int, bool]:
+    """Run one diagnostic COUNT with LIMIT ?+1; report (count, capped).
+
+    A capped result returns ``ORCA_MAX_COUNT_ROWS + 1`` and marks the caller's
+    count as a lower bound, so the panel says "at least N" instead of printing
+    a sentinel as if it were the truth.
+    """
+    raw = int(cur.execute(sql, params + (ORCA_MAX_COUNT_ROWS + 1,)).fetchone()[0] or 0)
+    if raw > ORCA_MAX_COUNT_ROWS:
+        return ORCA_MAX_COUNT_ROWS + 1, True
+    return raw, False
+
+
 def _orca_set_read_degraded(reason: str) -> None:
     """Record why a read produced no/partial data (empty reason clears it)."""
     global _ORCA_READ_DEGRADED
@@ -5686,9 +5703,10 @@ def read_orca_sessions(
     """
     own = os.getuid() if uid is None else uid
     trusted_uids: Sequence[int] = (own, 0)
-    global _ORCA_DB_SKIPPED, _ORCA_READ_DEGRADED
+    global _ORCA_DB_SKIPPED, _ORCA_READ_DEGRADED, _ORCA_RECORD_COUNT_CAPPED
     _ORCA_DB_SKIPPED = 0
     _ORCA_READ_DEGRADED = ""
+    _ORCA_RECORD_COUNT_CAPPED = False
     held = _orca_hold_db_dir(db_path, trust_root, own, trusted_uids)
     if held is None:
         # Absent is normal (no Orca install); present-but-refused is a degraded
@@ -5779,8 +5797,8 @@ def read_orca_sessions(
                 "  json_extract(record_json, '$.lease.ownerProcess.pid') AS owner_pid, "
                 "  json_extract(record_json, '$.lastRunPlacement.agent.pid') AS placement_pid "
                 "FROM agent_session_records "
-                "WHERE json_valid(record_json) "
-                "  AND length(record_json) <= ? "
+                "WHERE length(CAST(record_json AS BLOB)) <= ? "
+                "  AND json_valid(record_json) "
                 "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
                 "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) "
                 "ORDER BY COALESCE(json_extract(record_json, '$.updatedAt'), 0) DESC "
@@ -5793,31 +5811,53 @@ def read_orca_sessions(
 
         # Count what the bounded slice leaves out, so the snapshot can show a
         # degraded read/record count instead of quietly rendering fewer cards.
+        # Each COUNT is itself bounded (a lower bound is enough for a warning),
+        # runs under the same progress-handler deadline as the candidate query,
+        # and an abort is NEVER swallowed into a clean read.
         skipped_records = 0
         try:
-            skipped_records += int(cur.execute(
-                "SELECT COUNT(*) FROM agent_session_records WHERE NOT json_valid(record_json);"
-            ).fetchone()[0] or 0)
+            counted, capped = _orca_bounded_count(
+                cur,
+                "SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records "
+                "WHERE length(CAST(record_json AS BLOB)) <= ? "
+                "  AND NOT json_valid(record_json) LIMIT ?);",
+                (ORCA_MAX_RECORD_BYTES,),
+            )
+            skipped_records += counted
+            _ORCA_RECORD_COUNT_CAPPED = _ORCA_RECORD_COUNT_CAPPED or capped
         except Exception:
+            # Counting is diagnostic; an abort is caught once after the block,
+            # never converted into a clean empty read here.
             pass
         try:
-            skipped_records += int(cur.execute(
-                "SELECT COUNT(*) FROM agent_session_records "
-                "WHERE json_valid(record_json) AND length(record_json) > ? "
+            counted, capped = _orca_bounded_count(
+                cur,
+                "SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records "
+                "WHERE length(CAST(record_json AS BLOB)) > ? LIMIT ?);",
+                (ORCA_MAX_RECORD_BYTES,),
+            )
+            skipped_records += counted
+            _ORCA_RECORD_COUNT_CAPPED = _ORCA_RECORD_COUNT_CAPPED or capped
+            live_total, capped = _orca_bounded_count(
+                cur,
+                "SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records "
+                "WHERE length(CAST(record_json AS BLOB)) <= ? "
+                "  AND json_valid(record_json) "
                 "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
-                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?);",
+                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) "
+                "  LIMIT ?);",
                 (ORCA_MAX_RECORD_BYTES, cutoff_ms),
-            ).fetchone()[0] or 0)
-            live_total = int(cur.execute(
-                "SELECT COUNT(*) FROM agent_session_records "
-                "WHERE json_valid(record_json) AND length(record_json) <= ? "
-                "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
-                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?);",
-                (ORCA_MAX_RECORD_BYTES, cutoff_ms),
-            ).fetchone()[0] or 0)
+            )
             skipped_records += max(0, live_total - len(candidate_rows))
+            _ORCA_RECORD_COUNT_CAPPED = _ORCA_RECORD_COUNT_CAPPED or capped
         except Exception:
+            # Counting is diagnostic; an abort is caught once after the block,
+            # never converted into a clean empty read here.
             pass
+        if aborted["hit"]:
+            _orca_set_read_degraded("query deadline")
+            _ORCA_DB_SKIPPED = skipped_records
+            return False, []
 
         candidates: List[Dict[str, Any]] = []
         seen_ids: Set[str] = set()
@@ -6069,6 +6109,9 @@ def read_orca_sessions(
             return False, []
         return True, cards
     except Exception:
+        # Content-free by design: never echo DB bytes/prompt text, but do not
+        # let an unexpected read failure look like a clean empty read either.
+        _orca_set_read_degraded("state DB read failed")
         return False, []
     finally:
         if conn is not None:
@@ -7504,6 +7547,7 @@ def fetch_all_agents() -> Dict[str, Any]:
         "hermes_peers": peer_status,
         "orca_connected": bool(query_orca_terminals()),
         "orca_skipped_records": _ORCA_DB_SKIPPED,
+        "orca_skipped_capped": _ORCA_RECORD_COUNT_CAPPED,
         "orca_read_degraded": _ORCA_READ_DEGRADED,
         "summary": {
             "total": total,
@@ -8719,6 +8763,7 @@ def dump_status_json(data: Dict[str, Any]) -> str:
         ],
         "orca_connected": bool(payload.get("orca_connected", False)),
         "orca_skipped_records": _bounded_number(payload.get("orca_skipped_records") or 0),
+        "orca_skipped_capped": bool(payload.get("orca_skipped_capped", False)),
         "orca_read_degraded": _clip_text(payload.get("orca_read_degraded"), 120),
         "summary": counts,
         "agents": [],

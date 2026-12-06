@@ -222,5 +222,103 @@
     "find": "    if (orcaReason) return \"Orca read degraded: \" + orcaReason\n",
     "replace": "    if (False) return \"Orca read degraded: \" + orcaReason\n",
     "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_footer_reads_orca_skipped_records_and_reason"
+  },
+  {
+    "name": "an aborted COUNT is checked before the empty-slice return",
+    "file": "agent_ctl.py",
+    "find": "        if aborted[\"hit\"]:\n            _orca_set_read_degraded(\"query deadline\")\n            _ORCA_DB_SKIPPED = skipped_records\n            return False, []\n\n        candidates: List[Dict[str, Any]] = []\n",
+    "replace": "        if False:\n            _orca_set_read_degraded(\"query deadline\")\n            _ORCA_DB_SKIPPED = skipped_records\n            return False, []\n\n        candidates: List[Dict[str, Any]] = []\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_budget_exhausted_during_counting_is_degraded_not_clean"
+  },
+  {
+    "name": "record bound is bytes, not characters",
+    "file": "agent_ctl.py",
+    "find": "                \"  json_extract(record_json, '$.lastRunPlacement.agent.pid') AS placement_pid \"\n                \"FROM agent_session_records \"\n                \"WHERE length(CAST(record_json AS BLOB)) <= ? \"\n                \"  AND json_valid(record_json) \"\n",
+    "replace": "                \"  json_extract(record_json, '$.lastRunPlacement.agent.pid') AS placement_pid \"\n                \"FROM agent_session_records \"\n                \"WHERE length(record_json) <= ? \"\n                \"  AND json_valid(record_json) \"\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_oversized_record_is_skipped_before_extraction"
+  },
+  {
+    "name": "byte bound is ordered before json_valid",
+    "file": "agent_ctl.py",
+    "find": "                \"  json_extract(record_json, '$.lastRunPlacement.agent.pid') AS placement_pid \"\n                \"FROM agent_session_records \"\n                \"WHERE length(CAST(record_json AS BLOB)) <= ? \"\n                \"  AND json_valid(record_json) \"\n",
+    "replace": "                \"  json_extract(record_json, '$.lastRunPlacement.agent.pid') AS placement_pid \"\n                \"FROM agent_session_records \"\n                \"WHERE json_valid(record_json) \"\n                \"  AND length(CAST(record_json AS BLOB)) <= ? \"\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderSqlGuards.test_byte_bound_precedes_json_valid_in_the_candidate_query"
+  },
+  {
+    "name": "unexpected read failure still records a content-free reason",
+    "file": "agent_ctl.py",
+    "find": "        _orca_set_read_degraded(\"state DB read failed\")\n",
+    "replace": "        _orca_set_read_degraded(\"\")\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_unexpected_read_error_sets_a_content_free_reason"
+  },
+  {
+    "name": "diagnostic COUNT keeps its LIMIT",
+    "file": "agent_ctl.py",
+    "find": "                \"WHERE length(CAST(record_json AS BLOB)) <= ? \"\n                \"  AND NOT json_valid(record_json) LIMIT ?);\",\n",
+    "replace": "                \"WHERE length(CAST(record_json AS BLOB)) <= ? \"\n                \"  AND NOT json_valid(record_json));\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_record_count_cap_is_reported_as_a_lower_bound"
+  },
+  {
+    "name": "counted cap renders at least, not an exact sentinel",
+    "file": "agent_ctl.py",
+    "find": "    if raw > ORCA_MAX_COUNT_ROWS:\n        return ORCA_MAX_COUNT_ROWS + 1, True\n",
+    "replace": "    if False:\n        return ORCA_MAX_COUNT_ROWS + 1, True\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_record_count_cap_is_reported_as_a_lower_bound"
+  },
+  {
+    "name": "count sentinel is cap+1 so the cap is detectable",
+    "file": "agent_ctl.py",
+    "find": "    raw = int(cur.execute(sql, params + (ORCA_MAX_COUNT_ROWS + 1,)).fetchone()[0] or 0)\n",
+    "replace": "    raw = int(cur.execute(sql, params + (ORCA_MAX_COUNT_ROWS,)).fetchone()[0] or 0)\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_record_count_cap_is_reported_as_a_lower_bound"
+  },
+  {
+    "name": "panel footer reads the capped flag",
+    "file": "Panel.qml",
+    "find": "    var orcaCapped = Boolean(root.rawData && root.rawData.orca_skipped_capped)\n",
+    "replace": "    var orcaCapped = false\n",
+    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_footer_reads_orca_skipped_records_and_reason"
+  },
+  {
+    "name": "snapshot carries the capped flag",
+    "file": "agent_ctl.py",
+    "find": "        \"orca_skipped_capped\": _ORCA_RECORD_COUNT_CAPPED,\n",
+    "replace": "        \"orca_skipped_capped\": False,\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_snapshot_carries_the_orca_skipped_count_and_read_reason"
+  },
+  {
+    "name": "oversized count stays length-only (no json_valid)",
+    "file": "agent_ctl.py",
+    "find": "                \"SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records \"\n                \"WHERE length(CAST(record_json AS BLOB)) > ? LIMIT ?);\",\n",
+    "replace": "                \"SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records \"\n                \"WHERE length(CAST(record_json AS BLOB)) > ? \"\n                \"  AND json_valid(record_json) LIMIT ?);\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_oversized_but_malformed_record_is_counted"
+  },
+  {
+    "name": "second diagnostic COUNT keeps its LIMIT",
+    "file": "agent_ctl.py",
+    "find": "                \"WHERE length(CAST(record_json AS BLOB)) > ? LIMIT ?);\",\n",
+    "replace": "                \"WHERE length(CAST(record_json AS BLOB)) > ?);\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_live_oversized_record_is_counted"
+  },
+  {
+    "name": "third diagnostic COUNT keeps its LIMIT",
+    "file": "agent_ctl.py",
+    "find": "                \"WHERE length(CAST(record_json AS BLOB)) <= ? \"\n                \"  AND json_valid(record_json) \"\n                \"  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' \"\n                \"       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) \"\n                \"  LIMIT ?);\",\n",
+    "replace": "                \"WHERE length(CAST(record_json AS BLOB)) <= ? \"\n                \"  AND json_valid(record_json) \"\n                \"  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' \"\n                \"       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) \"\n                \"  );\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_candidate_cap_overflow_is_counted_by_the_live_total"
+  },
+  {
+    "name": "panel footer really branches on capped",
+    "file": "Panel.qml",
+    "find": "      if (orcaCapped) {\n",
+    "replace": "      if (!orcaCapped) {\n",
+    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_footer_reads_orca_skipped_records_and_reason"
+  },
+  {
+    "name": "dump_status_json fallback carries the capped flag",
+    "file": "agent_ctl.py",
+    "find": "        \"orca_skipped_capped\": bool(payload.get(\"orca_skipped_capped\", False)),\n",
+    "replace": "        \"orca_skipped_capped\": False,\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_dump_status_json_fallback_keeps_the_capped_flag"
   }
 ]

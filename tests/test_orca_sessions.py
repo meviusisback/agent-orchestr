@@ -158,7 +158,7 @@ def _record(
         record["options"] = {"model": model}
     if isinstance(placement_pid, int) and placement_pid > 0:
         record["lastRunPlacement"] = {"kind": "direct", "agent": {"pid": placement_pid}}
-    return json.dumps(record)
+    return json.dumps(record, ensure_ascii=False)
 
 
 def _item(conn, session_id, item_id, *, kind="message", lifecycle=None, live_work=0,
@@ -178,6 +178,57 @@ def _chat_state(conn, session_id, workspace_id="ws", activity=1796133590000):
         "VALUES (?, ?, 1, ?)",
         (session_id, workspace_id, activity),
     )
+
+
+class _DeadlineCursor:
+    """Cursor proxy that can advance a fake clock after the candidate query."""
+
+    def __init__(self, real, clock):
+        object.__setattr__(self, "_real", real)
+        object.__setattr__(self, "_clock", clock)
+        object.__setattr__(self, "_last_sql", "")
+
+    def execute(self, sql, params=()):
+        object.__setattr__(self, "_last_sql", sql)
+        self._real.execute(sql, params)
+        return self
+
+    def fetchall(self):
+        rows = self._real.fetchall()
+        if "AS record_session_id" in self._last_sql:
+            # The candidate query is done; the next diagnostic COUNT must see a
+            # clock past the deadline so its progress handler aborts.
+            self._clock["now"] = 10 ** 9
+        return rows
+
+    def fetchone(self):
+        return self._real.fetchone()
+
+    def __iter__(self):
+        return iter(self._real)
+
+
+class _DeadlineConn:
+    """Connection proxy forwarding everything except cursor() to the real DB."""
+
+    def __init__(self, real, clock):
+        object.__setattr__(self, "_real", real)
+        object.__setattr__(self, "_clock", clock)
+
+    def __setattr__(self, name, value):
+        if name in ("_real", "_clock"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._real, name, value)
+
+    def cursor(self):
+        return _DeadlineCursor(self._real.cursor(), self._clock)
+
+    def set_progress_handler(self, *args, **kwargs):
+        return self._real.set_progress_handler(*args, **kwargs)
+
+    def close(self):
+        return self._real.close()
 
 
 class OrcaReaderCase(unittest.TestCase):
@@ -403,18 +454,19 @@ class TestOrcaStateMapping(OrcaReaderCase):
         self.assertEqual(ac._ORCA_DB_SKIPPED, 0)
 
     def test_oversized_record_is_skipped_before_extraction(self):
-        """The whole-record bound must be applied BEFORE json_extract.
+        """The whole-record bound is BYTES and applies BEFORE json_extract.
 
-        A huge pasted lastTurn.prompt is a stall path if SQLite materialises it
-        first. With the bound in the WHERE it is excluded and counted, and a
-        reduced budget still completes.
+        The prompt is multi-byte: its character count is under the 4 MiB
+        constant but its UTF-8 byte count is over it. A character `length()`
+        would admit it; `length(CAST(... AS BLOB))` excludes it before
+        `json_valid` parses it. With a reduced budget the read still completes.
         """
         conn = _create_orca_db(self.db_path)
         now_ms = int(self.now * 1000) - 5000
         conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
                      ("s-normal", _record("s-normal", updated_ms=now_ms)))
         _chat_state(conn, "s-normal")
-        huge = "x" * (ac.ORCA_MAX_RECORD_BYTES + 1024)
+        huge = "\u00e9" * ((ac.ORCA_MAX_RECORD_BYTES // 2) + 1024)
         conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
                      ("s-oversized", _record("s-oversized", updated_ms=now_ms,
                                              last_state="settled", outcome="success",
@@ -470,13 +522,152 @@ class TestOrcaStateMapping(OrcaReaderCase):
         self.assertEqual(len(cards), ac.ORCA_MAX_CARDS)
         self.assertGreaterEqual(ac._ORCA_DB_SKIPPED, total - ac.ORCA_MAX_CARDS)
 
+    def test_candidate_cap_overflow_is_counted_by_the_live_total(self):
+        """More than ORCA_MAX_CANDIDATES live rows: the live_total count is the
+        third LIMIT-protected count, and its overflow must reach skipped_records."""
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        total = ac.ORCA_MAX_CANDIDATES + 6
+        for i in range(total):
+            sid = f"s-many-{i:03d}"
+            conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                         (sid, _record(sid, updated_ms=now_ms)))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual(len(cards), ac.ORCA_MAX_CARDS)
+        # 32 card-cap skips alone would be exactly max_candidates - max_cards;
+        # the extra 6 proves the live_total count contributed.
+        self.assertGreater(ac._ORCA_DB_SKIPPED,
+                           ac.ORCA_MAX_CANDIDATES - ac.ORCA_MAX_CARDS)
+
+    def test_dump_status_json_fallback_keeps_the_capped_flag(self):
+        huge = "x" * (ac.STATUS_MAX_BYTES + 100)
+        text = ac.dump_status_json({
+            "ok": True,
+            "junk": huge,
+            "orca_skipped_records": 513,
+            "orca_skipped_capped": True,
+            "summary": {"total": 1},
+        })
+        parsed = json.loads(text)
+        self.assertTrue(parsed.get("truncated"), parsed)
+        self.assertEqual(parsed.get("orca_skipped_records"), 513)
+        self.assertTrue(parsed.get("orca_skipped_capped"))
+
+    def test_record_count_cap_is_reported_as_a_lower_bound(self):
+        conn = _create_orca_db(self.db_path)
+        for i in range(ac.ORCA_MAX_COUNT_ROWS + 100):
+            conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                         (f"bad-{i}", "{not valid json"))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual(cards, [])
+        self.assertEqual(ac._ORCA_DB_SKIPPED, ac.ORCA_MAX_COUNT_ROWS + 1)
+        self.assertTrue(ac._ORCA_RECORD_COUNT_CAPPED)
+
+    def _oversized_record(self, session_id, *, updated_ms, claim="live"):
+        huge = "x" * (ac.ORCA_MAX_RECORD_BYTES + 1024)
+        return _record(session_id, updated_ms=updated_ms, last_state="settled",
+                       outcome="success", prompt=huge, claim=claim)
+
+    def test_stale_oversized_record_is_counted_by_the_length_only_query(self):
+        """Stale oversized rows are counted again, deliberately.
+
+        The oversized count is length-only (no json_valid, no live predicate),
+        so it counts a record the reader cannot parse whatever its timestamp.
+        A "check the state DB" nag is the safer direction.
+        """
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        stale_ms = int(self.now * 1000) - (ac.ORCA_RECENT_ACTIVE_SEC + 3600) * 1000
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-normal", _record("s-normal", updated_ms=now_ms)))
+        _chat_state(conn, "s-normal")
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-stale", self._oversized_record(
+                         "s-stale", updated_ms=stale_ms, claim="released")))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-normal"])
+        self.assertGreaterEqual(ac._ORCA_DB_SKIPPED, 1)
+        self.assertFalse(ac._ORCA_RECORD_COUNT_CAPPED)
+
+    def test_oversized_but_malformed_record_is_counted(self):
+        """A row that is both oversized AND invalid must not fall between counts.
+
+        The malformed count is size-bounded; the oversized count is length-only,
+        so it sees this row even though json_valid would reject it. This is the
+        reproduced regression: skipped=1 before, skipped=0 at 9b5ba7d.
+        """
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-normal", _record("s-normal", updated_ms=now_ms)))
+        _chat_state(conn, "s-normal")
+        invalid_oversized = "{not valid json " + ("x" * (ac.ORCA_MAX_RECORD_BYTES + 1024))
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-both", invalid_oversized))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-normal"])
+        self.assertGreaterEqual(ac._ORCA_DB_SKIPPED, 1)
+        self.assertFalse(ac._ORCA_RECORD_COUNT_CAPPED)
+
+    def test_live_oversized_record_is_counted(self):
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-normal", _record("s-normal", updated_ms=now_ms)))
+        _chat_state(conn, "s-normal")
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-live-big", self._oversized_record(
+                         "s-live-big", updated_ms=now_ms)))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-normal"])
+        self.assertGreaterEqual(ac._ORCA_DB_SKIPPED, 1)
+        self.assertFalse(ac._ORCA_RECORD_COUNT_CAPPED)
+
     def test_snapshot_carries_the_orca_skipped_count_and_read_reason(self):
         old_skipped = ac._ORCA_DB_SKIPPED
         old_reason = ac._ORCA_READ_DEGRADED
-        ac._ORCA_DB_SKIPPED = 3
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        ac._ORCA_DB_SKIPPED = 513
         ac._ORCA_READ_DEGRADED = "state DB schema missing"
+        ac._ORCA_RECORD_COUNT_CAPPED = True
         self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
         self.addCleanup(setattr, ac, "_ORCA_READ_DEGRADED", old_reason)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
         with mock.patch.object(ac, "get_herdr_server_pids", return_value=[]), \
              mock.patch.object(ac, "herdr_session_sockets", return_value=[]), \
              mock.patch.object(ac, "herdr_core_sockets", return_value=[]), \
@@ -487,22 +678,9 @@ class TestOrcaStateMapping(OrcaReaderCase):
              mock.patch.object(ac, "read_hermes_registry", return_value=[]), \
              mock.patch.object(ac, "query_orca_terminals", return_value=[]):
             data = ac.fetch_all_agents()
-        self.assertEqual(data["orca_skipped_records"], 3)
+        self.assertEqual(data["orca_skipped_records"], 513)
+        self.assertTrue(data["orca_skipped_capped"])
         self.assertEqual(data["orca_read_degraded"], "state DB schema missing")
-        old = ac._ORCA_DB_SKIPPED
-        ac._ORCA_DB_SKIPPED = 3
-        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old)
-        with mock.patch.object(ac, "get_herdr_server_pids", return_value=[]), \
-             mock.patch.object(ac, "herdr_session_sockets", return_value=[]), \
-             mock.patch.object(ac, "herdr_core_sockets", return_value=[]), \
-             mock.patch.object(ac, "herdr_machine_list", return_value=[]), \
-             mock.patch.object(ac, "scan_orca_agents", return_value=[]), \
-             mock.patch.object(ac, "scan_standalone_agents", return_value=[]), \
-             mock.patch.object(ac, "_collect_peer_cards", return_value=([], [])), \
-             mock.patch.object(ac, "read_hermes_registry", return_value=[]), \
-             mock.patch.object(ac, "query_orca_terminals", return_value=[]):
-            data = ac.fetch_all_agents()
-        self.assertEqual(data["orca_skipped_records"], 3)
 
 
 class TestOrcaReaderConfinement(OrcaReaderCase):
@@ -528,6 +706,41 @@ class TestOrcaReaderConfinement(OrcaReaderCase):
         self.assertEqual(cards, [])
         self.assertEqual(ac._ORCA_READ_DEGRADED, "state DB schema missing")
 
+    def test_budget_exhausted_during_counting_is_degraded_not_clean(self):
+        """An aborted COUNT must not become 'clean read, 0 skipped'.
+
+        The live slice is empty (every record is invalid), so the early return
+        is reached only after the count block. The fake clock moves past the
+        deadline once the candidate query finishes; the first COUNT aborts via
+        the progress handler and must surface as a read reason.
+        """
+        conn = _create_orca_db(self.db_path)
+        for i in range(1000):
+            conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                         (f"bad-{i}", "{not valid json"))
+        conn.commit()
+        conn.close()
+        clock = {"now": 1000.0}
+        real_connect = ac.sqlite3.connect
+        old_reason = ac._ORCA_READ_DEGRADED
+        old_seconds = ac.ORCA_QUERY_SECONDS
+        old_step = ac.ORCA_QUERY_STEP_BUDGET
+        ac.ORCA_QUERY_SECONDS = 5.0
+        ac.ORCA_QUERY_STEP_BUDGET = 1
+        self.addCleanup(setattr, ac, "_ORCA_READ_DEGRADED", old_reason)
+        self.addCleanup(setattr, ac, "ORCA_QUERY_SECONDS", old_seconds)
+        self.addCleanup(setattr, ac, "ORCA_QUERY_STEP_BUDGET", old_step)
+
+        def connect_proxy(*args, **kwargs):
+            return _DeadlineConn(real_connect(*args, **kwargs), clock)
+
+        with mock.patch.object(ac.time, "monotonic", side_effect=lambda: clock["now"]), \
+             mock.patch.object(ac.sqlite3, "connect", side_effect=connect_proxy):
+            ok, cards = self.read()
+        self.assertFalse(ok, "an aborted COUNT was reported as a clean read")
+        self.assertEqual(cards, [])
+        self.assertEqual(ac._ORCA_READ_DEGRADED, "query deadline")
+
     def test_corrupt_db_is_silent_and_never_echoes_content(self):
         secret = "sk-ant-api03-secretvalue1234567890abcdef"
         with open(self.db_path, "wb") as f:
@@ -540,6 +753,22 @@ class TestOrcaReaderConfinement(OrcaReaderCase):
         self.assertEqual(cards, [])
         self.assertEqual(err.getvalue(), "")
         self.assertNotIn(secret, err.getvalue())
+        self.assertIn(ac._ORCA_READ_DEGRADED,
+                      ("schema query failed", "state DB read failed"))
+        self.assertNotIn(secret, ac._ORCA_READ_DEGRADED)
+
+    def test_unexpected_read_error_sets_a_content_free_reason(self):
+        conn = _create_orca_db(self.db_path)
+        conn.close()
+        old = ac._ORCA_READ_DEGRADED
+        self.addCleanup(setattr, ac, "_ORCA_READ_DEGRADED", old)
+        with mock.patch.object(ac, "_orca_sidecars_trusted",
+                               side_effect=RuntimeError("secret prompt text")):
+            ok, cards = self.read()
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+        self.assertEqual(ac._ORCA_READ_DEGRADED, "state DB read failed")
+        self.assertNotIn("secret", ac._ORCA_READ_DEGRADED)
 
     def test_symlinked_db_is_refused(self):
         real = os.path.join(self.base, "real.db")
@@ -1022,13 +1251,34 @@ class TestOrcaProcessClassification(unittest.TestCase):
         self.assertIsNone(ac._orca_terminal_pid({"pid": "5"}))
 
 
+class TestOrcaReaderSqlGuards(unittest.TestCase):
+    def test_byte_bound_precedes_json_valid_in_the_candidate_query(self):
+        with open(os.path.join(ROOT, "agent_ctl.py"), encoding="utf-8") as f:
+            src = f.read()
+        start = src.index("AS record_session_id")
+        end = src.index("LIMIT ?;", start)
+        block = src[start:end]
+        self.assertIn('"WHERE length(CAST(record_json AS BLOB)) <= ? "', block)
+        self.assertLess(
+            block.index('"WHERE length(CAST(record_json AS BLOB)) <= ? "'),
+            block.index('"  AND json_valid(record_json) "'),
+        )
+        self.assertNotIn('"  AND length(record_json) <= ? "', src)
+
+
 class TestOrcaPanelWiring(unittest.TestCase):
     def test_panel_footer_reads_orca_skipped_records_and_reason(self):
         with open(os.path.join(ROOT, "Panel.qml"), encoding="utf-8") as f:
             qml = f.read()
         self.assertIn("orca_skipped_records", qml)
+        self.assertIn("orca_skipped_capped", qml)
         self.assertIn("orca_read_degraded", qml)
         self.assertIn("orcaSkipped > 0", qml)
+        self.assertIn("orcaCapped", qml)
+        self.assertIn("Boolean(root.rawData && root.rawData.orca_skipped_capped)", qml)
+        self.assertIn("if (orcaCapped) {", qml)
+        self.assertIn("at least ", qml)
+        self.assertIn("record count capped", qml)
         self.assertIn("Orca record skipped", qml)
         self.assertIn("Orca records skipped", qml)
         self.assertIn('if (orcaReason) return "Orca read degraded: "', qml)

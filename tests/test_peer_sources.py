@@ -1291,7 +1291,7 @@ class PeerFooterDiagnostics(unittest.TestCase):
         return bad
 
     @staticmethod
-    def footer_hint(rows, agents, kill_error="", orca_skipped=0, orca_reason=""):
+    def footer_hint(rows, agents, kill_error="", orca_skipped=0, orca_reason="", orca_capped=False):
         """Mirror of Panel.qml footerHint().
 
         Kept faithful to the QML: if this drifts, the test asserts a string the
@@ -1303,6 +1303,8 @@ class PeerFooterDiagnostics(unittest.TestCase):
         if orca_reason:
             return "Orca read degraded: " + orca_reason
         if int(orca_skipped or 0) > 0:
+            if orca_capped:
+                return f"at least {int(orca_skipped)} Orca records skipped · record count capped"
             return ("1 Orca record skipped · check the state DB"
                     if int(orca_skipped) == 1
                     else f"{int(orca_skipped)} Orca records skipped · check the state DB")
@@ -1380,6 +1382,10 @@ class PeerFooterDiagnostics(unittest.TestCase):
     def test_orca_read_failure_reason_is_visible_in_the_footer(self):
         self.assertEqual(self.footer_hint([], [], orca_reason="state DB schema missing"),
                          "Orca read degraded: state DB schema missing")
+
+    def test_orca_capped_count_renders_at_least(self):
+        self.assertEqual(self.footer_hint([], [], orca_skipped=513, orca_capped=True),
+                         "at least 513 Orca records skipped · record count capped")
 
     def test_clean_orca_snapshot_adds_no_footer_warning(self):
         self.assertEqual(self.footer_hint([], [], orca_skipped=0),
