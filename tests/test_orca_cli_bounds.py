@@ -110,6 +110,32 @@ def _journal_host_reason():
     )
 
 
+def _sandbox_ancestor_uids():
+    """Uids that read as root in this process's mount/user namespace.
+
+    `/` is uid 0 on a normal host and 65534 in the bwrap shape used by the
+    verifier. The guard keeps `{0, euid}` in production; tests inject the uid
+    the sandbox actually shows instead of weakening it.
+    """
+    try:
+        root_uid = os.stat("/").st_uid
+    except OSError:
+        root_uid = 0
+    return tuple(dict.fromkeys((os.getuid(), 0, root_uid)))
+
+
+def _anchor_chain_for_test(testcase):
+    """Make the real chain walk use this host's sandbox root uid."""
+    real = ac._orca_cli_chain_trusted
+    uids = _sandbox_ancestor_uids()
+
+    def chain(path, ancestor_uids=None):
+        return real(path, uids if ancestor_uids is None else ancestor_uids)
+
+    testcase.addCleanup(setattr, ac, "_orca_cli_chain_trusted", real)
+    ac._orca_cli_chain_trusted = chain
+
+
 class OrcaCliBoundsCase(unittest.TestCase):
     """Each test points ORCA_CLI at a purpose-built stub."""
 
@@ -118,6 +144,7 @@ class OrcaCliBoundsCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.dir = self._tmp.name
         self.pidfile = os.path.join(self.dir, "stub.pid")
+        _anchor_chain_for_test(self)
         # Absolute cache timestamps assume machine uptime, so derive them, and
         # every test gets its own tick so a latched failure cannot leak across.
         stale = time.monotonic() - ac._ORCA_CACHE_TTL - 1.0
@@ -128,6 +155,8 @@ class OrcaCliBoundsCase(unittest.TestCase):
         # Every case is hermetic about the journal: nothing may land in the
         # real $XDG_RUNTIME_DIR while the suite runs.
         self._saved_journal_dir = ac._ORCA_JOURNAL_DIR
+        self._saved_cli_degraded = ac._ORCA_CLI_DEGRADED
+        self.addCleanup(setattr, ac, "_ORCA_CLI_DEGRADED", self._saved_cli_degraded)
         ac._ORCA_JOURNAL_DIR = self.dir
 
     @property
@@ -427,10 +456,15 @@ class OrcaCliBoundsCase(unittest.TestCase):
         self._stub("time.sleep(120)\n")
         collector = textwrap.dedent(f"""
             import importlib.util
+            import os
             spec = importlib.util.spec_from_file_location("ac", {os.path.join(REPO_ROOT, 'agent_ctl.py')!r})
             m = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(m)
             m.ORCA_CLI = {os.path.join(self.dir, 'stub.py')!r}
+            uids = (os.getuid(), 0, os.stat("/").st_uid)
+            real_chain = m._orca_cli_chain_trusted
+            m._orca_cli_chain_trusted = lambda path, ancestor_uids=None: real_chain(
+                path, uids if ancestor_uids is None else ancestor_uids)
             open({log!r}, "w").write("ready")
             m.query_orca_terminals(timeout=30)
         """)
@@ -460,10 +494,14 @@ class OrcaCliTrustCase(unittest.TestCase):
         self.marker = os.path.join(self.dir, "spawned")
         self._saved_cli = ac.ORCA_CLI
         self._saved_journal = ac._ORCA_JOURNAL_DIR
+        self._saved_cli_degraded = ac._ORCA_CLI_DEGRADED
         self.addCleanup(setattr, ac, "ORCA_CLI", self._saved_cli)
         self.addCleanup(setattr, ac, "_ORCA_JOURNAL_DIR", self._saved_journal)
+        self.addCleanup(setattr, ac, "_ORCA_CLI_DEGRADED", self._saved_cli_degraded)
+        _anchor_chain_for_test(self)
         ac.ORCA_CLI = ""
         ac._ORCA_JOURNAL_DIR = self.dir
+        ac._ORCA_CLI_DEGRADED = ""
         stale = time.monotonic() - ac._ORCA_CACHE_TTL - 1.0
         ac._ORCA_CACHE.update({
             "ts": stale, "failed_ts": stale, "terminals": [],
@@ -488,20 +526,37 @@ class OrcaCliTrustCase(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(ac.query_orca_terminals(timeout=1.0), [])
         self.assertIn("refused", err.getvalue())
+        self.assertTrue(ac._ORCA_CLI_DEGRADED, "refusal was not exposed for the footer")
         self.assertFalse(os.path.exists(self.marker),
                          "an untrusted binary was executed")
 
-    def test_path_substituted_binary_is_never_searched(self):
-        """A same-named executable earlier in PATH must not become the CLI."""
+    def test_world_writable_path_binary_is_refused(self):
+        """PATH may name the binary; the resolved file still has to be trusted."""
         bindir = os.path.join(self.dir, "path-bin")
-        self._write_orca(bindir=bindir)
+        self._write_orca(bindir=bindir, mode=0o777)
         with mock.patch.object(ac, "_ORCA_CLI_KNOWN_PATHS", ()), \
              mock.patch.dict(os.environ, {"PATH": bindir}, clear=False):
             os.environ.pop(ac.ORCA_CLI_ENV, None)
-            path, reason = ac.resolve_orca_cli()
+            path, reason = ac.resolve_orca_cli(
+                ancestor_uids=_sandbox_ancestor_uids())
             self.assertEqual(path, "")
             self.assertIn("no trusted", reason)
             self._query_refuses()
+
+    def test_trusted_path_binary_is_accepted(self):
+        """A PATH-resolved binary that passes the trust checks is usable."""
+        bindir = os.path.join(self.dir, "path-bin")
+        path = self._write_orca(bindir=bindir)
+        with mock.patch.object(ac, "_ORCA_CLI_KNOWN_PATHS", ()), \
+             mock.patch.dict(os.environ, {"PATH": bindir}, clear=False):
+            os.environ.pop(ac.ORCA_CLI_ENV, None)
+            resolved, reason = ac.resolve_orca_cli(
+                ancestor_uids=_sandbox_ancestor_uids())
+            self.assertEqual(reason, "")
+            self.assertEqual(resolved, os.path.realpath(path))
+            self.assertEqual(ac.query_orca_terminals(timeout=4.0), [])
+        self.assertTrue(os.path.exists(self.marker), "the trusted PATH binary never ran")
+        self.assertEqual(ac._ORCA_CLI_DEGRADED, "")
 
     def test_world_writable_absolute_binary_is_refused(self):
         """An explicit absolute path still has to pass the owner/mode check."""
@@ -555,12 +610,14 @@ class OrcaCliTrustCase(unittest.TestCase):
 
     def test_trusted_absolute_binary_is_accepted_and_runs(self):
         path = self._write_orca()
-        resolved, reason = ac.resolve_orca_cli(path)
+        resolved, reason = ac.resolve_orca_cli(
+            path, ancestor_uids=_sandbox_ancestor_uids())
         self.assertEqual(reason, "")
         self.assertEqual(resolved, os.path.realpath(path))
         ac.ORCA_CLI = path
         self.assertEqual(ac.query_orca_terminals(timeout=4.0), [])
         self.assertTrue(os.path.exists(self.marker), "the trusted binary never ran")
+        self.assertEqual(ac._ORCA_CLI_DEGRADED, "")
 
 
 class OrcaTickDeadlineCase(OrcaCliBoundsCase):
@@ -1164,12 +1221,17 @@ class OrcaOrphanJournalCase(OrcaCliBoundsCase):
         log = os.path.join(self.dir, "collector.log")
         collector = textwrap.dedent(f"""
             import importlib.util
+            import os
             spec = importlib.util.spec_from_file_location(
                 "ac", {os.path.join(REPO_ROOT, 'agent_ctl.py')!r})
             m = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(m)
             m.ORCA_CLI = {os.path.join(self.dir, 'stub.py')!r}
             m._ORCA_JOURNAL_DIR = {self.dir!r}
+            uids = (os.getuid(), 0, os.stat("/").st_uid)
+            real_chain = m._orca_cli_chain_trusted
+            m._orca_cli_chain_trusted = lambda path, ancestor_uids=None: real_chain(
+                path, uids if ancestor_uids is None else ancestor_uids)
             open({log!r}, "w").write("ready")
             m.query_orca_terminals(timeout={timeout})
         """)

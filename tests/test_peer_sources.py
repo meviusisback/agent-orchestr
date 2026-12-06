@@ -459,14 +459,14 @@ class RedactionShapes(unittest.TestCase):
         shapes = {
             "google-api": "AIza" + "Sy" + "a" * 33,
             "slack-bot": "xoxb-" + "1234" + "-" + "a" * 16,
-            "slack-app": "xapp-" + "1234" + "-" + "a" * 16,
+            "slack-app": "xapp-" + "1-" + "1234" + "-" + "a" * 16,
             "stripe-secret": "sk_" + "live_" + "abcd" + "efgh5678ijkl",
             "stripe-restricted": "rk_" + "test_" + "abcd" + "efgh5678ijkl",
             "github-oauth": "gho_" + "abcd" + "efgh5678ijkl",
-            "gitlab-pat": "glpat-" + "abcd" + "efgh5678ijkl",
-            "huggingface": "hf_" + "abcd" + "efgh5678ijkl",
-            "npm": "npm_" + "abcd" + "efgh5678ijkl",
-            "pypi": "pypi-" + "abcd" + "efgh5678ijkl",
+            "gitlab-pat": "glpat-" + "abcd" + "efgh5678ijkl" + "mnop",
+            "huggingface": "hf_" + "a" * 34,
+            "npm": "npm_" + "a" * 36,
+            "pypi": "pypi-" + "a" * 50,
             "jwt": "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12,
             "pem": ("-----BEGIN RSA PRIVATE KEY-----\n"
                     + "MIIEprivatebody" + "\n" + "-----END RSA PRIVATE KEY-----"),
@@ -479,6 +479,19 @@ class RedactionShapes(unittest.TestCase):
                     self.fail(f"{label} shape survived redaction")
                 self.assertIn("before", out)
                 self.assertIn("after", out)
+
+    def test_identifier_shaped_text_is_not_redacted(self):
+        identifiers = (
+            "pypi-mirror-metadata-yaml",
+            "glpat-format-documentation",
+            "xoxb-configuration-value",
+            "xapp-handler-registry-v2",
+            "npm_config_registry_url",
+        )
+        for identifier in identifiers:
+            with self.subTest(identifier):
+                text = f"see {identifier} here"
+                self.assertEqual(ac.redact_secrets(text), text)
 
 
 class _StubPeer:

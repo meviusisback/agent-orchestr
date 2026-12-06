@@ -553,12 +553,15 @@ class TestOrcaStateMapping(OrcaReaderCase):
             "junk": huge,
             "orca_skipped_records": 513,
             "orca_skipped_capped": True,
+            "orca_cli_degraded": "no trusted orca executable on PATH",
             "summary": {"total": 1},
         })
         parsed = json.loads(text)
         self.assertTrue(parsed.get("truncated"), parsed)
         self.assertEqual(parsed.get("orca_skipped_records"), 513)
         self.assertTrue(parsed.get("orca_skipped_capped"))
+        self.assertEqual(parsed.get("orca_cli_degraded"),
+                         "no trusted orca executable on PATH")
 
     def test_record_count_cap_is_reported_as_a_lower_bound(self):
         conn = _create_orca_db(self.db_path)
@@ -662,12 +665,15 @@ class TestOrcaStateMapping(OrcaReaderCase):
         old_skipped = ac._ORCA_DB_SKIPPED
         old_reason = ac._ORCA_READ_DEGRADED
         old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        old_cli_reason = ac._ORCA_CLI_DEGRADED
         ac._ORCA_DB_SKIPPED = 513
         ac._ORCA_READ_DEGRADED = "state DB schema missing"
         ac._ORCA_RECORD_COUNT_CAPPED = True
+        ac._ORCA_CLI_DEGRADED = "'orca' is not a trusted executable"
         self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
         self.addCleanup(setattr, ac, "_ORCA_READ_DEGRADED", old_reason)
         self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        self.addCleanup(setattr, ac, "_ORCA_CLI_DEGRADED", old_cli_reason)
         with mock.patch.object(ac, "get_herdr_server_pids", return_value=[]), \
              mock.patch.object(ac, "herdr_session_sockets", return_value=[]), \
              mock.patch.object(ac, "herdr_core_sockets", return_value=[]), \
@@ -681,6 +687,8 @@ class TestOrcaStateMapping(OrcaReaderCase):
         self.assertEqual(data["orca_skipped_records"], 513)
         self.assertTrue(data["orca_skipped_capped"])
         self.assertEqual(data["orca_read_degraded"], "state DB schema missing")
+        self.assertEqual(data["orca_cli_degraded"],
+                         "'orca' is not a trusted executable")
 
 
 class TestOrcaReaderConfinement(OrcaReaderCase):
@@ -1273,6 +1281,7 @@ class TestOrcaPanelWiring(unittest.TestCase):
         self.assertIn("orca_skipped_records", qml)
         self.assertIn("orca_skipped_capped", qml)
         self.assertIn("orca_read_degraded", qml)
+        self.assertIn("orca_cli_degraded", qml)
         self.assertIn("orcaSkipped > 0", qml)
         self.assertIn("orcaCapped", qml)
         self.assertIn("Boolean(root.rawData && root.rawData.orca_skipped_capped)", qml)
@@ -1282,6 +1291,7 @@ class TestOrcaPanelWiring(unittest.TestCase):
         self.assertIn("Orca record skipped", qml)
         self.assertIn("Orca records skipped", qml)
         self.assertIn('if (orcaReason) return "Orca read degraded: "', qml)
+        self.assertIn('if (orcaCliReason) return "Orca CLI refused: "', qml)
 
     @staticmethod
     def _badge(status, waiting_kind=None):

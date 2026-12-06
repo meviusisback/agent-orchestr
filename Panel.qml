@@ -123,14 +123,17 @@ Panel {
   function footerHint() {
     if (root.killError) return "Terminate failed: " + root.killError
     if (root.killNotice) return root.killNotice
-    // The Orca reader is bounded and reports two different things: why a READ
-    // failed (orca_read_degraded), and how many RECORDS it could not represent
-    // (invalid/oversized/identity/cap). Say which, in the footer vocabulary
-    // used for a failed peer.
+    // The Orca reader is bounded and reports different failures: why a READ
+    // failed (orca_read_degraded), why the CLI was refused (orca_cli_degraded,
+    // which hides terminal-only cards), and how many RECORDS it could not
+    // represent (invalid/oversized/identity/cap). Say which, in the footer
+    // vocabulary used for a failed peer.
     var orcaReason = String((root.rawData && root.rawData.orca_read_degraded) || "")
+    var orcaCliReason = String((root.rawData && root.rawData.orca_cli_degraded) || "")
     var orcaSkipped = Number(root.rawData && root.rawData.orca_skipped_records) || 0
     var orcaCapped = Boolean(root.rawData && root.rawData.orca_skipped_capped)
     if (orcaReason) return "Orca read degraded: " + orcaReason
+    if (orcaCliReason) return "Orca CLI refused: " + orcaCliReason
     if (orcaSkipped > 0) {
       if (orcaCapped) {
         return "at least " + orcaSkipped + " Orca records skipped · record count capped"

@@ -22,6 +22,7 @@ import pwd
 import re
 import signal
 import selectors
+import shutil
 import ssl
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -1449,19 +1450,23 @@ def redact_secrets(text: str) -> str:
     t = re.sub(r"\b(ghp_[a-zA-Z0-9]{4})[a-zA-Z0-9]{16,}\b", r"\1…[REDACTED]", t)
     t = re.sub(r"\b((?:gho|ghu|ghs|ghr)_[a-zA-Z0-9]{4})[a-zA-Z0-9]{12,}\b", r"\1…[REDACTED]", t)
     t = re.sub(r"\b(github_pat_[a-zA-Z0-9_]{4})[a-zA-Z0-9_]{16,}\b", r"\1…[REDACTED]", t)
-    # GitLab personal/project access tokens
-    t = re.sub(r"\b(glpat-[a-zA-Z0-9]{4})[a-zA-Z0-9_-]{12,}\b", r"\1…[REDACTED]", t)
+    # GitLab personal/project access tokens (20-char random tail; require a
+    # digit so prose like "glpat-format-documentation" is not eaten).
+    t = re.sub(r"\b(glpat-[a-zA-Z0-9]{4})(?=[a-zA-Z0-9_-]*\d)[a-zA-Z0-9_-]{16,}\b", r"\1…[REDACTED]", t)
     # Stripe live/test secret and restricted keys
     t = re.sub(r"\b((?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{4})[a-zA-Z0-9]{10,}\b", r"\1…[REDACTED]", t)
-    # Hugging Face / npm / PyPI tokens
-    t = re.sub(r"\b(hf_[a-zA-Z0-9]{4})[a-zA-Z0-9]{12,}\b", r"\1…[REDACTED]", t)
-    t = re.sub(r"\b(npm_[a-zA-Z0-9]{4})[a-zA-Z0-9]{12,}\b", r"\1…[REDACTED]", t)
-    t = re.sub(r"\b(pypi-[a-zA-Z0-9]{4})[a-zA-Z0-9_-]{12,}\b", r"\1…[REDACTED]", t)
+    # Hugging Face / npm / PyPI tokens, at their real body lengths so short
+    # identifier-shaped words do not match.
+    t = re.sub(r"\b(hf_[a-zA-Z0-9]{4})[a-zA-Z0-9]{30,}\b", r"\1…[REDACTED]", t)
+    t = re.sub(r"\b(npm_[a-zA-Z0-9]{4})[a-zA-Z0-9]{32,}\b", r"\1…[REDACTED]", t)
+    t = re.sub(r"\b(pypi-[a-zA-Z0-9_-]{4})[a-zA-Z0-9_-]{46,}\b", r"\1…[REDACTED]", t)
     # Google API keys
     t = re.sub(r"\b(AIza[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{12,}\b", r"\1…[REDACTED]", t)
-    # Slack bot/user/app/refresh tokens
-    t = re.sub(r"\b(xox[abposr]-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{12,}\b", r"\1…[REDACTED]", t)
-    t = re.sub(r"\b(xapp-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{12,}\b", r"\1…[REDACTED]", t)
+    # Slack bot/user/app/refresh tokens. Real `xox*` bodies start with the
+    # workspace/team digits and `xapp` with its version (`xapp-1-`), so a
+    # letters-only identifier such as "xoxb-configuration-value" is not a token.
+    t = re.sub(r"\b(xox[abposr]-\d{4})[a-zA-Z0-9-]{10,}\b", r"\1…[REDACTED]", t)
+    t = re.sub(r"\b(xapp-\d+-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{6,}\b", r"\1…[REDACTED]", t)
     # AWS Access Key IDs
     t = re.sub(r"\b(AKIA[0-9A-Z]{4})[0-9A-Z]{12}\b", r"\1…[REDACTED]", t)
     # PEM private-key blocks and three-segment JWTs
@@ -3577,25 +3582,34 @@ def shorten_path(path: str) -> str:
 # be collected here.
 
 ORCA_CLI_ENV = "ORCA_CLI_PATH"
-# A PATH entry must never choose the binary this collector runs. Only these
-# install locations are considered when no explicit override is set, and every
-# candidate (override included) must pass the same owner/mode/executable check.
+# Known install locations, including the shim Orca itself puts on PATH on this
+# platform. PATH itself is not trusted; the path it resolves to is checked.
 _ORCA_CLI_KNOWN_PATHS = (
     "/usr/bin/orca",
     "/usr/local/bin/orca",
     "/opt/orca/bin/orca",
     os.path.join(os.path.expanduser("~"), ".local", "bin", "orca"),
+    os.path.join(os.path.expanduser("~"), ".config", "orca",
+                 "linux-orca-cli-shim", "orca"),
 )
 
 
-def _orca_cli_chain_trusted(path: str) -> bool:
+def _orca_cli_chain_trusted(path: str,
+                            ancestor_uids: Optional[Sequence[int]] = None) -> bool:
     """Every directory above `path` is ours-or-root owned and not writable.
 
     A trusted file behind a writable or foreign-owned directory can be replaced
     between the check and exec, so the file check alone is not enough. The
     sticky-bit exception matches the other trust walks in this file: /tmp can
     be a safe parent because another user cannot rename our entry there.
+
+    `ancestor_uids` is the injectable trust anchor (same contract as
+    `validated_home`). The default is root plus this euid; a bwrap user
+    namespace maps root to another uid, and a caller that knows the sandbox
+    shape can pass that uid rather than making the guard weaker.
     """
+    trusted_uids = ((0, os.geteuid())
+                    if ancestor_uids is None else tuple(ancestor_uids))
     current = os.path.dirname(path)
     while True:
         try:
@@ -3604,9 +3618,10 @@ def _orca_cli_chain_trusted(path: str) -> bool:
             return False
         if not stat.S_ISDIR(info.st_mode):
             return False
-        if info.st_uid not in (0, os.geteuid()):
+        if info.st_uid not in trusted_uids:
             return False
-        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+        writable = stat.S_IMODE(info.st_mode) & 0o022
+        if writable and not info.st_mode & stat.S_ISVTX:
             return False
         parent = os.path.dirname(current)
         if current == "/" or parent == current:
@@ -3614,7 +3629,8 @@ def _orca_cli_chain_trusted(path: str) -> bool:
         current = parent
 
 
-def _orca_cli_trusted_executable(path: str) -> Optional[str]:
+def _orca_cli_trusted_executable(path: str,
+                                 ancestor_uids: Optional[Sequence[int]] = None) -> Optional[str]:
     """Resolve `path` and return it only when it is a trusted executable."""
     if not path or not os.path.isabs(path):
         return None
@@ -3636,31 +3652,39 @@ def _orca_cli_trusted_executable(path: str) -> Optional[str]:
         return None
     if not os.access(real, os.X_OK):
         return None
-    if not _orca_cli_chain_trusted(real):
+    if not _orca_cli_chain_trusted(real, ancestor_uids):
         return None
     return real
 
 
-def resolve_orca_cli(override: Optional[str] = None) -> Tuple[str, str]:
+def resolve_orca_cli(override: Optional[str] = None,
+                     ancestor_uids: Optional[Sequence[int]] = None) -> Tuple[str, str]:
     """Return ``(absolute_path, "")`` or ``("", refusal_reason)``.
 
-    PATH is never searched: a same-named binary earlier in PATH would otherwise
-    become the process this plugin runs. An explicit ``ORCA_CLI_PATH`` (or the
-    `override` argument) is still honoured, but only after the same check.
+    Known install locations are tried first, then ``shutil.which("orca")``.
+    PATH is never trusted blindly: whichever path it resolves to still has to
+    pass the owner/mode/executable and ancestor-chain checks. An explicit
+    ``ORCA_CLI_PATH`` (or the `override` argument) is honoured, but only after
+    the same check.
     """
     explicit = os.environ.get(ORCA_CLI_ENV) if override is None else override
     if explicit:
-        trusted = _orca_cli_trusted_executable(explicit)
+        trusted = _orca_cli_trusted_executable(explicit, ancestor_uids)
         if trusted:
             return trusted, ""
         if not os.path.isabs(str(explicit)):
             return "", f"{explicit!r} is not an absolute path"
         return "", f"{explicit!r} is not a trusted executable"
     for candidate in _ORCA_CLI_KNOWN_PATHS:
-        trusted = _orca_cli_trusted_executable(candidate)
+        trusted = _orca_cli_trusted_executable(candidate, ancestor_uids)
         if trusted:
             return trusted, ""
-    return "", "no trusted orca executable in " + ", ".join(_ORCA_CLI_KNOWN_PATHS)
+    found = shutil.which("orca")
+    if found:
+        trusted = _orca_cli_trusted_executable(found, ancestor_uids)
+        if trusted:
+            return trusted, ""
+    return "", "no trusted orca executable on PATH or in " + ", ".join(_ORCA_CLI_KNOWN_PATHS)
 
 
 # Resolved once per collector process (each panel poll is a fresh process).
@@ -3692,6 +3716,10 @@ _ORCA_RECORD_COUNT_CAPPED = False
 # query error, deadline). Kept separate from the record count so "nothing was
 # dropped" and "nothing was read" cannot be confused.
 _ORCA_READ_DEGRADED = ""
+# Non-empty when no trusted orca CLI could be spawned. This is a distinct
+# failure from a DB read: the state DB may be fine while the terminal roster
+# (such as `orca:term:` cards) is missing, so the footer must say so.
+_ORCA_CLI_DEGRADED = ""
 
 # Map an Orca terminal to a known agent type from its cleaned title. Titles
 # like "Hermes", "OMP" or "Pi" are set by Orca's own tab-title detection.
@@ -4553,6 +4581,12 @@ def _orca_cli_for_spawn() -> Tuple[str, str]:
     return resolve_orca_cli()
 
 
+def _orca_cli_degraded(reason: str) -> None:
+    """Record why the CLI was refused (empty clears it for the footer)."""
+    global _ORCA_CLI_DEGRADED
+    _ORCA_CLI_DEGRADED = str(reason or "")[:160]
+
+
 def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
     """Return the live terminals known to the Orca runtime, cached briefly.
 
@@ -4643,9 +4677,13 @@ def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
     if not cli:
         print(f"agent_ctl: orca CLI refused ({cli_refusal}); skipping Orca terminal scan",
               file=sys.stderr)
+        _orca_cli_degraded(cli_refusal or "no trusted orca executable")
         _ORCA_CACHE["failed_ts"] = time.monotonic()
         _ORCA_CACHE["failed_tick"] = _ORCA_CACHE["tick"]
         return _ORCA_CACHE["terminals"]
+    # A resolved CLI is a clean probe start; clear a refusal left by an earlier
+    # tick so the footer does not keep claiming the roster is missing.
+    _orca_cli_degraded("")
 
     # Clamp to the tick, then hold back what the teardown needs. A probe
     # admitted below the floor could reach the panel's watchdog while still
@@ -7687,6 +7725,7 @@ def fetch_all_agents() -> Dict[str, Any]:
         "orca_skipped_records": _ORCA_DB_SKIPPED,
         "orca_skipped_capped": _ORCA_RECORD_COUNT_CAPPED,
         "orca_read_degraded": _ORCA_READ_DEGRADED,
+        "orca_cli_degraded": _ORCA_CLI_DEGRADED,
         "summary": {
             "total": total,
             "working": working_count,
@@ -8903,6 +8942,7 @@ def dump_status_json(data: Dict[str, Any]) -> str:
         "orca_skipped_records": _bounded_number(payload.get("orca_skipped_records") or 0),
         "orca_skipped_capped": bool(payload.get("orca_skipped_capped", False)),
         "orca_read_degraded": _clip_text(payload.get("orca_read_degraded"), 120),
+        "orca_cli_degraded": _clip_text(payload.get("orca_cli_degraded"), 160),
         "summary": counts,
         "agents": [],
         "workspaces": [],

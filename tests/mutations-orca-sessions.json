@@ -324,36 +324,85 @@
   {
     "name": "Google API keys are redacted",
     "file": "agent_ctl.py",
-    "find": "    t = re.sub(r\"\\b(AIza[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{12,}\\b\", r\"\\1…[REDACTED]\", t)\n",
+    "find": "    t = re.sub(r\"\\b(AIza[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{12,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
     "replace": "",
     "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
   },
   {
-    "name": "Slack tokens are redacted",
+    "name": "Slack bot tokens are redacted",
     "file": "agent_ctl.py",
-    "find": "    t = re.sub(r\"\\b(xox[abposr]-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{12,}\\b\", r\"\\1…[REDACTED]\", t)\n",
+    "find": "    t = re.sub(r\"\\b(xox[abposr]-\\d{4})[a-zA-Z0-9-]{10,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "Slack app tokens are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(xapp-\\d+-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{6,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
     "replace": "",
     "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
   },
   {
     "name": "Stripe short-token shapes are redacted",
     "file": "agent_ctl.py",
-    "find": "    t = re.sub(r\"\\b((?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{4})[a-zA-Z0-9]{10,}\\b\", r\"\\1…[REDACTED]\", t)\n",
+    "find": "    t = re.sub(r\"\\b((?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{4})[a-zA-Z0-9]{10,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
     "replace": "",
     "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
   },
   {
-    "name": "GitLab/GitHub short-token shapes are redacted",
+    "name": "GitLab short-token shapes are redacted",
     "file": "agent_ctl.py",
-    "find": "    t = re.sub(r\"\\b(glpat-[a-zA-Z0-9]{4})[a-zA-Z0-9_-]{12,}\\b\", r\"\\1…[REDACTED]\", t)\n",
+    "find": "    t = re.sub(r\"\\b(glpat-[a-zA-Z0-9]{4})(?=[a-zA-Z0-9_-]*\\d)[a-zA-Z0-9_-]{16,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
     "replace": "",
     "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
   },
   {
-    "name": "Hugging Face/npm/PyPI short-token shapes are redacted",
+    "name": "Hugging Face tokens are redacted",
     "file": "agent_ctl.py",
-    "find": "    t = re.sub(r\"\\b(hf_[a-zA-Z0-9]{4})[a-zA-Z0-9]{12,}\\b\", r\"\\1…[REDACTED]\", t)\n",
+    "find": "    t = re.sub(r\"\\b(hf_[a-zA-Z0-9]{4})[a-zA-Z0-9]{30,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
     "replace": "",
     "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "npm tokens are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(npm_[a-zA-Z0-9]{4})[a-zA-Z0-9]{32,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "PyPI tokens are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(pypi-[a-zA-Z0-9_-]{4})[a-zA-Z0-9_-]{46,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "PyPI identifier shape is not over-matched",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(pypi-[a-zA-Z0-9_-]{4})[a-zA-Z0-9_-]{46,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "    t = re.sub(r\"\\b(pypi-[a-zA-Z0-9_-]{12,})\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "test": "tests.test_peer_sources.RedactionShapes.test_identifier_shaped_text_is_not_redacted"
+  },
+  {
+    "name": "GitLab identifier shape is not over-matched",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(glpat-[a-zA-Z0-9]{4})(?=[a-zA-Z0-9_-]*\\d)[a-zA-Z0-9_-]{16,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "    t = re.sub(r\"\\b(glpat-[a-zA-Z0-9_-]{12,})\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "test": "tests.test_peer_sources.RedactionShapes.test_identifier_shaped_text_is_not_redacted"
+  },
+  {
+    "name": "Slack bot identifier shape is not over-matched",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(xox[abposr]-\\d{4})[a-zA-Z0-9-]{10,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "    t = re.sub(r\"\\b(xox[abposr]-[a-zA-Z0-9-]{4}[a-zA-Z0-9-]{12,})\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "test": "tests.test_peer_sources.RedactionShapes.test_identifier_shaped_text_is_not_redacted"
+  },
+  {
+    "name": "Slack app identifier shape is not over-matched",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(xapp-\\d+-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{6,}\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "replace": "    t = re.sub(r\"\\b(xapp-[a-zA-Z0-9-]{4}[a-zA-Z0-9-]{12,})\\b\", r\"\\1\u2026[REDACTED]\", t)\n",
+    "test": "tests.test_peer_sources.RedactionShapes.test_identifier_shaped_text_is_not_redacted"
   }
 ]
