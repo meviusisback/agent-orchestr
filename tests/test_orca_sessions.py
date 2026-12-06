@@ -158,7 +158,7 @@ def _record(
         record["options"] = {"model": model}
     if isinstance(placement_pid, int) and placement_pid > 0:
         record["lastRunPlacement"] = {"kind": "direct", "agent": {"pid": placement_pid}}
-    return json.dumps(record)
+    return json.dumps(record, ensure_ascii=False)
 
 
 def _item(conn, session_id, item_id, *, kind="message", lifecycle=None, live_work=0,
@@ -178,6 +178,57 @@ def _chat_state(conn, session_id, workspace_id="ws", activity=1796133590000):
         "VALUES (?, ?, 1, ?)",
         (session_id, workspace_id, activity),
     )
+
+
+class _DeadlineCursor:
+    """Cursor proxy that can advance a fake clock after the candidate query."""
+
+    def __init__(self, real, clock):
+        object.__setattr__(self, "_real", real)
+        object.__setattr__(self, "_clock", clock)
+        object.__setattr__(self, "_last_sql", "")
+
+    def execute(self, sql, params=()):
+        object.__setattr__(self, "_last_sql", sql)
+        self._real.execute(sql, params)
+        return self
+
+    def fetchall(self):
+        rows = self._real.fetchall()
+        if "AS record_session_id" in self._last_sql:
+            # The candidate query is done; the next diagnostic COUNT must see a
+            # clock past the deadline so its progress handler aborts.
+            self._clock["now"] = 10 ** 9
+        return rows
+
+    def fetchone(self):
+        return self._real.fetchone()
+
+    def __iter__(self):
+        return iter(self._real)
+
+
+class _DeadlineConn:
+    """Connection proxy forwarding everything except cursor() to the real DB."""
+
+    def __init__(self, real, clock):
+        object.__setattr__(self, "_real", real)
+        object.__setattr__(self, "_clock", clock)
+
+    def __setattr__(self, name, value):
+        if name in ("_real", "_clock"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._real, name, value)
+
+    def cursor(self):
+        return _DeadlineCursor(self._real.cursor(), self._clock)
+
+    def set_progress_handler(self, *args, **kwargs):
+        return self._real.set_progress_handler(*args, **kwargs)
+
+    def close(self):
+        return self._real.close()
 
 
 class OrcaReaderCase(unittest.TestCase):
@@ -403,18 +454,19 @@ class TestOrcaStateMapping(OrcaReaderCase):
         self.assertEqual(ac._ORCA_DB_SKIPPED, 0)
 
     def test_oversized_record_is_skipped_before_extraction(self):
-        """The whole-record bound must be applied BEFORE json_extract.
+        """The whole-record bound is BYTES and applies BEFORE json_extract.
 
-        A huge pasted lastTurn.prompt is a stall path if SQLite materialises it
-        first. With the bound in the WHERE it is excluded and counted, and a
-        reduced budget still completes.
+        The prompt is multi-byte: its character count is under the 4 MiB
+        constant but its UTF-8 byte count is over it. A character `length()`
+        would admit it; `length(CAST(... AS BLOB))` excludes it before
+        `json_valid` parses it. With a reduced budget the read still completes.
         """
         conn = _create_orca_db(self.db_path)
         now_ms = int(self.now * 1000) - 5000
         conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
                      ("s-normal", _record("s-normal", updated_ms=now_ms)))
         _chat_state(conn, "s-normal")
-        huge = "x" * (ac.ORCA_MAX_RECORD_BYTES + 1024)
+        huge = "\u00e9" * ((ac.ORCA_MAX_RECORD_BYTES // 2) + 1024)
         conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
                      ("s-oversized", _record("s-oversized", updated_ms=now_ms,
                                              last_state="settled", outcome="success",
@@ -528,6 +580,41 @@ class TestOrcaReaderConfinement(OrcaReaderCase):
         self.assertEqual(cards, [])
         self.assertEqual(ac._ORCA_READ_DEGRADED, "state DB schema missing")
 
+    def test_budget_exhausted_during_counting_is_degraded_not_clean(self):
+        """An aborted COUNT must not become 'clean read, 0 skipped'.
+
+        The live slice is empty (every record is invalid), so the early return
+        is reached only after the count block. The fake clock moves past the
+        deadline once the candidate query finishes; the first COUNT aborts via
+        the progress handler and must surface as a read reason.
+        """
+        conn = _create_orca_db(self.db_path)
+        for i in range(1000):
+            conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                         (f"bad-{i}", "{not valid json"))
+        conn.commit()
+        conn.close()
+        clock = {"now": 1000.0}
+        real_connect = ac.sqlite3.connect
+        old_reason = ac._ORCA_READ_DEGRADED
+        old_seconds = ac.ORCA_QUERY_SECONDS
+        old_step = ac.ORCA_QUERY_STEP_BUDGET
+        ac.ORCA_QUERY_SECONDS = 5.0
+        ac.ORCA_QUERY_STEP_BUDGET = 1
+        self.addCleanup(setattr, ac, "_ORCA_READ_DEGRADED", old_reason)
+        self.addCleanup(setattr, ac, "ORCA_QUERY_SECONDS", old_seconds)
+        self.addCleanup(setattr, ac, "ORCA_QUERY_STEP_BUDGET", old_step)
+
+        def connect_proxy(*args, **kwargs):
+            return _DeadlineConn(real_connect(*args, **kwargs), clock)
+
+        with mock.patch.object(ac.time, "monotonic", side_effect=lambda: clock["now"]), \
+             mock.patch.object(ac.sqlite3, "connect", side_effect=connect_proxy):
+            ok, cards = self.read()
+        self.assertFalse(ok, "an aborted COUNT was reported as a clean read")
+        self.assertEqual(cards, [])
+        self.assertEqual(ac._ORCA_READ_DEGRADED, "query deadline")
+
     def test_corrupt_db_is_silent_and_never_echoes_content(self):
         secret = "sk-ant-api03-secretvalue1234567890abcdef"
         with open(self.db_path, "wb") as f:
@@ -540,6 +627,22 @@ class TestOrcaReaderConfinement(OrcaReaderCase):
         self.assertEqual(cards, [])
         self.assertEqual(err.getvalue(), "")
         self.assertNotIn(secret, err.getvalue())
+        self.assertIn(ac._ORCA_READ_DEGRADED,
+                      ("schema query failed", "state DB read failed"))
+        self.assertNotIn(secret, ac._ORCA_READ_DEGRADED)
+
+    def test_unexpected_read_error_sets_a_content_free_reason(self):
+        conn = _create_orca_db(self.db_path)
+        conn.close()
+        old = ac._ORCA_READ_DEGRADED
+        self.addCleanup(setattr, ac, "_ORCA_READ_DEGRADED", old)
+        with mock.patch.object(ac, "_orca_sidecars_trusted",
+                               side_effect=RuntimeError("secret prompt text")):
+            ok, cards = self.read()
+        self.assertFalse(ok)
+        self.assertEqual(cards, [])
+        self.assertEqual(ac._ORCA_READ_DEGRADED, "state DB read failed")
+        self.assertNotIn("secret", ac._ORCA_READ_DEGRADED)
 
     def test_symlinked_db_is_refused(self):
         real = os.path.join(self.base, "real.db")
@@ -1020,6 +1123,21 @@ class TestOrcaProcessClassification(unittest.TestCase):
         self.assertEqual(ac._orca_terminal_pid({"process": {"pid": 7}}), 7)
         self.assertIsNone(ac._orca_terminal_pid({}))
         self.assertIsNone(ac._orca_terminal_pid({"pid": "5"}))
+
+
+class TestOrcaReaderSqlGuards(unittest.TestCase):
+    def test_byte_bound_precedes_json_valid_in_the_candidate_query(self):
+        with open(os.path.join(ROOT, "agent_ctl.py"), encoding="utf-8") as f:
+            src = f.read()
+        start = src.index("AS record_session_id")
+        end = src.index("LIMIT ?;", start)
+        block = src[start:end]
+        self.assertIn('"WHERE length(CAST(record_json AS BLOB)) <= ? "', block)
+        self.assertLess(
+            block.index('"WHERE length(CAST(record_json AS BLOB)) <= ? "'),
+            block.index('"  AND json_valid(record_json) "'),
+        )
+        self.assertNotIn('"  AND length(record_json) <= ? "', src)
 
 
 class TestOrcaPanelWiring(unittest.TestCase):

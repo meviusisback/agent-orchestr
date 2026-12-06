@@ -106,6 +106,7 @@ ORCA_RECENT_COMPLETED_SEC = 1800  # settled+success stays completed this long
 ORCA_MAX_CANDIDATES = 64          # records considered per read (ordered)
 ORCA_MAX_CARDS = 32               # cards emitted per read, like T3
 ORCA_MAX_RECORD_BYTES = 4 * 1024 * 1024  # whole record_json bound BEFORE json_extract
+ORCA_MAX_COUNT_ROWS = 512         # rows a diagnostic COUNT may scan per tick
 ORCA_MAX_PROMPT_BYTES = 256 * 1024     # one prompt payload cap before JSON parse
 ORCA_QUERY_STEP_BUDGET = 1000     # VM instructions between deadline checks
 ORCA_QUERY_SECONDS = 4.0          # wall clock allowed for the whole read
@@ -5779,8 +5780,8 @@ def read_orca_sessions(
                 "  json_extract(record_json, '$.lease.ownerProcess.pid') AS owner_pid, "
                 "  json_extract(record_json, '$.lastRunPlacement.agent.pid') AS placement_pid "
                 "FROM agent_session_records "
-                "WHERE json_valid(record_json) "
-                "  AND length(record_json) <= ? "
+                "WHERE length(CAST(record_json AS BLOB)) <= ? "
+                "  AND json_valid(record_json) "
                 "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
                 "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) "
                 "ORDER BY COALESCE(json_extract(record_json, '$.updatedAt'), 0) DESC "
@@ -5793,31 +5794,45 @@ def read_orca_sessions(
 
         # Count what the bounded slice leaves out, so the snapshot can show a
         # degraded read/record count instead of quietly rendering fewer cards.
+        # Each COUNT is itself bounded (a lower bound is enough for a warning),
+        # runs under the same progress-handler deadline as the candidate query,
+        # and an abort is NEVER swallowed into a clean read.
         skipped_records = 0
         try:
             skipped_records += int(cur.execute(
-                "SELECT COUNT(*) FROM agent_session_records WHERE NOT json_valid(record_json);"
+                "SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records "
+                "WHERE length(CAST(record_json AS BLOB)) <= ? "
+                "  AND NOT json_valid(record_json) LIMIT ?);",
+                (ORCA_MAX_RECORD_BYTES, ORCA_MAX_COUNT_ROWS),
             ).fetchone()[0] or 0)
         except Exception:
+            # Counting is diagnostic; an abort is caught once after the block,
+            # never converted into a clean empty read here.
             pass
         try:
             skipped_records += int(cur.execute(
-                "SELECT COUNT(*) FROM agent_session_records "
-                "WHERE json_valid(record_json) AND length(record_json) > ? "
-                "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
-                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?);",
-                (ORCA_MAX_RECORD_BYTES, cutoff_ms),
+                "SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records "
+                "WHERE length(CAST(record_json AS BLOB)) > ? LIMIT ?);",
+                (ORCA_MAX_RECORD_BYTES, ORCA_MAX_COUNT_ROWS),
             ).fetchone()[0] or 0)
             live_total = int(cur.execute(
-                "SELECT COUNT(*) FROM agent_session_records "
-                "WHERE json_valid(record_json) AND length(record_json) <= ? "
+                "SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records "
+                "WHERE length(CAST(record_json AS BLOB)) <= ? "
+                "  AND json_valid(record_json) "
                 "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
-                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?);",
-                (ORCA_MAX_RECORD_BYTES, cutoff_ms),
+                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) "
+                "  LIMIT ?);",
+                (ORCA_MAX_RECORD_BYTES, cutoff_ms, ORCA_MAX_COUNT_ROWS),
             ).fetchone()[0] or 0)
             skipped_records += max(0, live_total - len(candidate_rows))
         except Exception:
+            # Counting is diagnostic; an abort is caught once after the block,
+            # never converted into a clean empty read here.
             pass
+        if aborted["hit"]:
+            _orca_set_read_degraded("query deadline")
+            _ORCA_DB_SKIPPED = skipped_records
+            return False, []
 
         candidates: List[Dict[str, Any]] = []
         seen_ids: Set[str] = set()
@@ -6069,6 +6084,9 @@ def read_orca_sessions(
             return False, []
         return True, cards
     except Exception:
+        # Content-free by design: never echo DB bytes/prompt text, but do not
+        # let an unexpected read failure look like a clean empty read either.
+        _orca_set_read_degraded("state DB read failed")
         return False, []
     finally:
         if conn is not None:
