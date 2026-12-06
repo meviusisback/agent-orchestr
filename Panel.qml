@@ -129,8 +129,12 @@ Panel {
     // used for a failed peer.
     var orcaReason = String((root.rawData && root.rawData.orca_read_degraded) || "")
     var orcaSkipped = Number(root.rawData && root.rawData.orca_skipped_records) || 0
+    var orcaCapped = Boolean(root.rawData && root.rawData.orca_skipped_capped)
     if (orcaReason) return "Orca read degraded: " + orcaReason
     if (orcaSkipped > 0) {
+      if (orcaCapped) {
+        return "at least " + orcaSkipped + " Orca records skipped · record count capped"
+      }
       return orcaSkipped === 1
         ? "1 Orca record skipped · check the state DB"
         : orcaSkipped + " Orca records skipped · check the state DB"

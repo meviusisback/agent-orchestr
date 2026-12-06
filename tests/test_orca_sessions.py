@@ -522,13 +522,81 @@ class TestOrcaStateMapping(OrcaReaderCase):
         self.assertEqual(len(cards), ac.ORCA_MAX_CARDS)
         self.assertGreaterEqual(ac._ORCA_DB_SKIPPED, total - ac.ORCA_MAX_CARDS)
 
+    def test_record_count_cap_is_reported_as_a_lower_bound(self):
+        conn = _create_orca_db(self.db_path)
+        for i in range(ac.ORCA_MAX_COUNT_ROWS + 100):
+            conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                         (f"bad-{i}", "{not valid json"))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual(cards, [])
+        self.assertEqual(ac._ORCA_DB_SKIPPED, ac.ORCA_MAX_COUNT_ROWS + 1)
+        self.assertTrue(ac._ORCA_RECORD_COUNT_CAPPED)
+
+    def _oversized_record(self, session_id, *, updated_ms, claim="live"):
+        huge = "x" * (ac.ORCA_MAX_RECORD_BYTES + 1024)
+        return _record(session_id, updated_ms=updated_ms, last_state="settled",
+                       outcome="success", prompt=huge, claim=claim)
+
+    def test_stale_oversized_record_does_not_raise_the_footer(self):
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        stale_ms = int(self.now * 1000) - (ac.ORCA_RECENT_ACTIVE_SEC + 3600) * 1000
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-normal", _record("s-normal", updated_ms=now_ms)))
+        _chat_state(conn, "s-normal")
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-stale", self._oversized_record(
+                         "s-stale", updated_ms=stale_ms, claim="released")))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-normal"])
+        self.assertEqual(ac._ORCA_DB_SKIPPED, 0)
+        self.assertFalse(ac._ORCA_RECORD_COUNT_CAPPED)
+
+    def test_live_oversized_record_is_counted(self):
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-normal", _record("s-normal", updated_ms=now_ms)))
+        _chat_state(conn, "s-normal")
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-live-big", self._oversized_record(
+                         "s-live-big", updated_ms=now_ms)))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-normal"])
+        self.assertGreaterEqual(ac._ORCA_DB_SKIPPED, 1)
+        self.assertFalse(ac._ORCA_RECORD_COUNT_CAPPED)
+
     def test_snapshot_carries_the_orca_skipped_count_and_read_reason(self):
         old_skipped = ac._ORCA_DB_SKIPPED
         old_reason = ac._ORCA_READ_DEGRADED
-        ac._ORCA_DB_SKIPPED = 3
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        ac._ORCA_DB_SKIPPED = 513
         ac._ORCA_READ_DEGRADED = "state DB schema missing"
+        ac._ORCA_RECORD_COUNT_CAPPED = True
         self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
         self.addCleanup(setattr, ac, "_ORCA_READ_DEGRADED", old_reason)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
         with mock.patch.object(ac, "get_herdr_server_pids", return_value=[]), \
              mock.patch.object(ac, "herdr_session_sockets", return_value=[]), \
              mock.patch.object(ac, "herdr_core_sockets", return_value=[]), \
@@ -539,22 +607,9 @@ class TestOrcaStateMapping(OrcaReaderCase):
              mock.patch.object(ac, "read_hermes_registry", return_value=[]), \
              mock.patch.object(ac, "query_orca_terminals", return_value=[]):
             data = ac.fetch_all_agents()
-        self.assertEqual(data["orca_skipped_records"], 3)
+        self.assertEqual(data["orca_skipped_records"], 513)
+        self.assertTrue(data["orca_skipped_capped"])
         self.assertEqual(data["orca_read_degraded"], "state DB schema missing")
-        old = ac._ORCA_DB_SKIPPED
-        ac._ORCA_DB_SKIPPED = 3
-        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old)
-        with mock.patch.object(ac, "get_herdr_server_pids", return_value=[]), \
-             mock.patch.object(ac, "herdr_session_sockets", return_value=[]), \
-             mock.patch.object(ac, "herdr_core_sockets", return_value=[]), \
-             mock.patch.object(ac, "herdr_machine_list", return_value=[]), \
-             mock.patch.object(ac, "scan_orca_agents", return_value=[]), \
-             mock.patch.object(ac, "scan_standalone_agents", return_value=[]), \
-             mock.patch.object(ac, "_collect_peer_cards", return_value=([], [])), \
-             mock.patch.object(ac, "read_hermes_registry", return_value=[]), \
-             mock.patch.object(ac, "query_orca_terminals", return_value=[]):
-            data = ac.fetch_all_agents()
-        self.assertEqual(data["orca_skipped_records"], 3)
 
 
 class TestOrcaReaderConfinement(OrcaReaderCase):
@@ -1145,8 +1200,13 @@ class TestOrcaPanelWiring(unittest.TestCase):
         with open(os.path.join(ROOT, "Panel.qml"), encoding="utf-8") as f:
             qml = f.read()
         self.assertIn("orca_skipped_records", qml)
+        self.assertIn("orca_skipped_capped", qml)
         self.assertIn("orca_read_degraded", qml)
         self.assertIn("orcaSkipped > 0", qml)
+        self.assertIn("orcaCapped", qml)
+        self.assertIn("Boolean(root.rawData && root.rawData.orca_skipped_capped)", qml)
+        self.assertIn("at least ", qml)
+        self.assertIn("record count capped", qml)
         self.assertIn("Orca record skipped", qml)
         self.assertIn("Orca records skipped", qml)
         self.assertIn('if (orcaReason) return "Orca read degraded: "', qml)

@@ -3578,6 +3578,9 @@ _ORCA_DB_READABLE = False
 # oversized record_json, unusable identity, or a cap overflow). A non-zero
 # count means cards may be missing, even though the read itself worked.
 _ORCA_DB_SKIPPED = 0
+# True when at least one diagnostic COUNT hit its row LIMIT, so the record
+# count is a lower bound ("at least N"), not an exact number.
+_ORCA_RECORD_COUNT_CAPPED = False
 # Non-empty only when the READ itself failed (untrusted/missing tables, budget,
 # query error, deadline). Kept separate from the record count so "nothing was
 # dropped" and "nothing was read" cannot be confused.
@@ -5631,6 +5634,19 @@ def _orca_name_present(parent_fd: int, name: str) -> bool:
         return True
 
 
+def _orca_bounded_count(cur: sqlite3.Cursor, sql: str, params: Tuple[Any, ...]) -> Tuple[int, bool]:
+    """Run one diagnostic COUNT with LIMIT ?+1; report (count, capped).
+
+    A capped result returns ``ORCA_MAX_COUNT_ROWS + 1`` and marks the caller's
+    count as a lower bound, so the panel says "at least N" instead of printing
+    a sentinel as if it were the truth.
+    """
+    raw = int(cur.execute(sql, params + (ORCA_MAX_COUNT_ROWS + 1,)).fetchone()[0] or 0)
+    if raw > ORCA_MAX_COUNT_ROWS:
+        return ORCA_MAX_COUNT_ROWS + 1, True
+    return raw, False
+
+
 def _orca_set_read_degraded(reason: str) -> None:
     """Record why a read produced no/partial data (empty reason clears it)."""
     global _ORCA_READ_DEGRADED
@@ -5687,9 +5703,10 @@ def read_orca_sessions(
     """
     own = os.getuid() if uid is None else uid
     trusted_uids: Sequence[int] = (own, 0)
-    global _ORCA_DB_SKIPPED, _ORCA_READ_DEGRADED
+    global _ORCA_DB_SKIPPED, _ORCA_READ_DEGRADED, _ORCA_RECORD_COUNT_CAPPED
     _ORCA_DB_SKIPPED = 0
     _ORCA_READ_DEGRADED = ""
+    _ORCA_RECORD_COUNT_CAPPED = False
     held = _orca_hold_db_dir(db_path, trust_root, own, trusted_uids)
     if held is None:
         # Absent is normal (no Orca install); present-but-refused is a degraded
@@ -5799,32 +5816,44 @@ def read_orca_sessions(
         # and an abort is NEVER swallowed into a clean read.
         skipped_records = 0
         try:
-            skipped_records += int(cur.execute(
+            counted, capped = _orca_bounded_count(
+                cur,
                 "SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records "
                 "WHERE length(CAST(record_json AS BLOB)) <= ? "
                 "  AND NOT json_valid(record_json) LIMIT ?);",
-                (ORCA_MAX_RECORD_BYTES, ORCA_MAX_COUNT_ROWS),
-            ).fetchone()[0] or 0)
+                (ORCA_MAX_RECORD_BYTES,),
+            )
+            skipped_records += counted
+            _ORCA_RECORD_COUNT_CAPPED = _ORCA_RECORD_COUNT_CAPPED or capped
         except Exception:
             # Counting is diagnostic; an abort is caught once after the block,
             # never converted into a clean empty read here.
             pass
         try:
-            skipped_records += int(cur.execute(
+            counted, capped = _orca_bounded_count(
+                cur,
                 "SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records "
-                "WHERE length(CAST(record_json AS BLOB)) > ? LIMIT ?);",
-                (ORCA_MAX_RECORD_BYTES, ORCA_MAX_COUNT_ROWS),
-            ).fetchone()[0] or 0)
-            live_total = int(cur.execute(
+                "WHERE length(CAST(record_json AS BLOB)) > ? "
+                "  AND json_valid(record_json) "
+                "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
+                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) "
+                "  LIMIT ?);",
+                (ORCA_MAX_RECORD_BYTES, cutoff_ms),
+            )
+            skipped_records += counted
+            _ORCA_RECORD_COUNT_CAPPED = _ORCA_RECORD_COUNT_CAPPED or capped
+            live_total, capped = _orca_bounded_count(
+                cur,
                 "SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records "
                 "WHERE length(CAST(record_json AS BLOB)) <= ? "
                 "  AND json_valid(record_json) "
                 "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
                 "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) "
                 "  LIMIT ?);",
-                (ORCA_MAX_RECORD_BYTES, cutoff_ms, ORCA_MAX_COUNT_ROWS),
-            ).fetchone()[0] or 0)
+                (ORCA_MAX_RECORD_BYTES, cutoff_ms),
+            )
             skipped_records += max(0, live_total - len(candidate_rows))
+            _ORCA_RECORD_COUNT_CAPPED = _ORCA_RECORD_COUNT_CAPPED or capped
         except Exception:
             # Counting is diagnostic; an abort is caught once after the block,
             # never converted into a clean empty read here.
@@ -7522,6 +7551,7 @@ def fetch_all_agents() -> Dict[str, Any]:
         "hermes_peers": peer_status,
         "orca_connected": bool(query_orca_terminals()),
         "orca_skipped_records": _ORCA_DB_SKIPPED,
+        "orca_skipped_capped": _ORCA_RECORD_COUNT_CAPPED,
         "orca_read_degraded": _ORCA_READ_DEGRADED,
         "summary": {
             "total": total,
@@ -8737,6 +8767,7 @@ def dump_status_json(data: Dict[str, Any]) -> str:
         ],
         "orca_connected": bool(payload.get("orca_connected", False)),
         "orca_skipped_records": _bounded_number(payload.get("orca_skipped_records") or 0),
+        "orca_skipped_capped": bool(payload.get("orca_skipped_capped", False)),
         "orca_read_degraded": _clip_text(payload.get("orca_read_degraded"), 120),
         "summary": counts,
         "agents": [],
