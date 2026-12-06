@@ -522,6 +522,44 @@ class TestOrcaStateMapping(OrcaReaderCase):
         self.assertEqual(len(cards), ac.ORCA_MAX_CARDS)
         self.assertGreaterEqual(ac._ORCA_DB_SKIPPED, total - ac.ORCA_MAX_CARDS)
 
+    def test_candidate_cap_overflow_is_counted_by_the_live_total(self):
+        """More than ORCA_MAX_CANDIDATES live rows: the live_total count is the
+        third LIMIT-protected count, and its overflow must reach skipped_records."""
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        total = ac.ORCA_MAX_CANDIDATES + 6
+        for i in range(total):
+            sid = f"s-many-{i:03d}"
+            conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                         (sid, _record(sid, updated_ms=now_ms)))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual(len(cards), ac.ORCA_MAX_CARDS)
+        # 32 card-cap skips alone would be exactly max_candidates - max_cards;
+        # the extra 6 proves the live_total count contributed.
+        self.assertGreater(ac._ORCA_DB_SKIPPED,
+                           ac.ORCA_MAX_CANDIDATES - ac.ORCA_MAX_CARDS)
+
+    def test_dump_status_json_fallback_keeps_the_capped_flag(self):
+        huge = "x" * (ac.STATUS_MAX_BYTES + 100)
+        text = ac.dump_status_json({
+            "ok": True,
+            "junk": huge,
+            "orca_skipped_records": 513,
+            "orca_skipped_capped": True,
+            "summary": {"total": 1},
+        })
+        parsed = json.loads(text)
+        self.assertTrue(parsed.get("truncated"), parsed)
+        self.assertEqual(parsed.get("orca_skipped_records"), 513)
+        self.assertTrue(parsed.get("orca_skipped_capped"))
+
     def test_record_count_cap_is_reported_as_a_lower_bound(self):
         conn = _create_orca_db(self.db_path)
         for i in range(ac.ORCA_MAX_COUNT_ROWS + 100):
@@ -544,7 +582,13 @@ class TestOrcaStateMapping(OrcaReaderCase):
         return _record(session_id, updated_ms=updated_ms, last_state="settled",
                        outcome="success", prompt=huge, claim=claim)
 
-    def test_stale_oversized_record_does_not_raise_the_footer(self):
+    def test_stale_oversized_record_is_counted_by_the_length_only_query(self):
+        """Stale oversized rows are counted again, deliberately.
+
+        The oversized count is length-only (no json_valid, no live predicate),
+        so it counts a record the reader cannot parse whatever its timestamp.
+        A "check the state DB" nag is the safer direction.
+        """
         conn = _create_orca_db(self.db_path)
         now_ms = int(self.now * 1000) - 5000
         stale_ms = int(self.now * 1000) - (ac.ORCA_RECENT_ACTIVE_SEC + 3600) * 1000
@@ -563,7 +607,34 @@ class TestOrcaStateMapping(OrcaReaderCase):
         ok, cards = self.read()
         self.assertTrue(ok)
         self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-normal"])
-        self.assertEqual(ac._ORCA_DB_SKIPPED, 0)
+        self.assertGreaterEqual(ac._ORCA_DB_SKIPPED, 1)
+        self.assertFalse(ac._ORCA_RECORD_COUNT_CAPPED)
+
+    def test_oversized_but_malformed_record_is_counted(self):
+        """A row that is both oversized AND invalid must not fall between counts.
+
+        The malformed count is size-bounded; the oversized count is length-only,
+        so it sees this row even though json_valid would reject it. This is the
+        reproduced regression: skipped=1 before, skipped=0 at 9b5ba7d.
+        """
+        conn = _create_orca_db(self.db_path)
+        now_ms = int(self.now * 1000) - 5000
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-normal", _record("s-normal", updated_ms=now_ms)))
+        _chat_state(conn, "s-normal")
+        invalid_oversized = "{not valid json " + ("x" * (ac.ORCA_MAX_RECORD_BYTES + 1024))
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-both", invalid_oversized))
+        conn.commit()
+        conn.close()
+        old_skipped = ac._ORCA_DB_SKIPPED
+        old_capped = ac._ORCA_RECORD_COUNT_CAPPED
+        self.addCleanup(setattr, ac, "_ORCA_DB_SKIPPED", old_skipped)
+        self.addCleanup(setattr, ac, "_ORCA_RECORD_COUNT_CAPPED", old_capped)
+        ok, cards = self.read()
+        self.assertTrue(ok)
+        self.assertEqual([c["pane_id"] for c in cards], ["orca:session:s-normal"])
+        self.assertGreaterEqual(ac._ORCA_DB_SKIPPED, 1)
         self.assertFalse(ac._ORCA_RECORD_COUNT_CAPPED)
 
     def test_live_oversized_record_is_counted(self):
@@ -1205,6 +1276,7 @@ class TestOrcaPanelWiring(unittest.TestCase):
         self.assertIn("orcaSkipped > 0", qml)
         self.assertIn("orcaCapped", qml)
         self.assertIn("Boolean(root.rawData && root.rawData.orca_skipped_capped)", qml)
+        self.assertIn("if (orcaCapped) {", qml)
         self.assertIn("at least ", qml)
         self.assertIn("record count capped", qml)
         self.assertIn("Orca record skipped", qml)

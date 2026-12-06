@@ -5833,12 +5833,8 @@ def read_orca_sessions(
             counted, capped = _orca_bounded_count(
                 cur,
                 "SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records "
-                "WHERE length(CAST(record_json AS BLOB)) > ? "
-                "  AND json_valid(record_json) "
-                "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
-                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) "
-                "  LIMIT ?);",
-                (ORCA_MAX_RECORD_BYTES, cutoff_ms),
+                "WHERE length(CAST(record_json AS BLOB)) > ? LIMIT ?);",
+                (ORCA_MAX_RECORD_BYTES,),
             )
             skipped_records += counted
             _ORCA_RECORD_COUNT_CAPPED = _ORCA_RECORD_COUNT_CAPPED or capped

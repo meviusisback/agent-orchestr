@@ -273,13 +273,6 @@
     "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_record_count_cap_is_reported_as_a_lower_bound"
   },
   {
-    "name": "oversized count only covers the live slice",
-    "file": "agent_ctl.py",
-    "find": "                \"WHERE length(CAST(record_json AS BLOB)) > ? \"\n                \"  AND json_valid(record_json) \"\n                \"  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' \"\n                \"       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) \"\n                \"  LIMIT ?);\",\n",
-    "replace": "                \"WHERE length(CAST(record_json AS BLOB)) > ? \"\n                \"  AND json_valid(record_json) \"\n                \"  AND ? > 0 \"\n                \"  LIMIT ?);\",\n",
-    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_stale_oversized_record_does_not_raise_the_footer"
-  },
-  {
     "name": "panel footer reads the capped flag",
     "file": "Panel.qml",
     "find": "    var orcaCapped = Boolean(root.rawData && root.rawData.orca_skipped_capped)\n",
@@ -292,5 +285,40 @@
     "find": "        \"orca_skipped_capped\": _ORCA_RECORD_COUNT_CAPPED,\n",
     "replace": "        \"orca_skipped_capped\": False,\n",
     "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_snapshot_carries_the_orca_skipped_count_and_read_reason"
+  },
+  {
+    "name": "oversized count stays length-only (no json_valid)",
+    "file": "agent_ctl.py",
+    "find": "                \"SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records \"\n                \"WHERE length(CAST(record_json AS BLOB)) > ? LIMIT ?);\",\n",
+    "replace": "                \"SELECT COUNT(*) FROM (SELECT 1 FROM agent_session_records \"\n                \"WHERE length(CAST(record_json AS BLOB)) > ? \"\n                \"  AND json_valid(record_json) LIMIT ?);\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_oversized_but_malformed_record_is_counted"
+  },
+  {
+    "name": "second diagnostic COUNT keeps its LIMIT",
+    "file": "agent_ctl.py",
+    "find": "                \"WHERE length(CAST(record_json AS BLOB)) > ? LIMIT ?);\",\n",
+    "replace": "                \"WHERE length(CAST(record_json AS BLOB)) > ?);\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_live_oversized_record_is_counted"
+  },
+  {
+    "name": "third diagnostic COUNT keeps its LIMIT",
+    "file": "agent_ctl.py",
+    "find": "                \"WHERE length(CAST(record_json AS BLOB)) <= ? \"\n                \"  AND json_valid(record_json) \"\n                \"  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' \"\n                \"       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) \"\n                \"  LIMIT ?);\",\n",
+    "replace": "                \"WHERE length(CAST(record_json AS BLOB)) <= ? \"\n                \"  AND json_valid(record_json) \"\n                \"  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' \"\n                \"       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) \"\n                \"  );\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_candidate_cap_overflow_is_counted_by_the_live_total"
+  },
+  {
+    "name": "panel footer really branches on capped",
+    "file": "Panel.qml",
+    "find": "      if (orcaCapped) {\n",
+    "replace": "      if (!orcaCapped) {\n",
+    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_footer_reads_orca_skipped_records_and_reason"
+  },
+  {
+    "name": "dump_status_json fallback carries the capped flag",
+    "file": "agent_ctl.py",
+    "find": "        \"orca_skipped_capped\": bool(payload.get(\"orca_skipped_capped\", False)),\n",
+    "replace": "        \"orca_skipped_capped\": False,\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_dump_status_json_fallback_keeps_the_capped_flag"
   }
 ]
