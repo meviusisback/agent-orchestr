@@ -1,24 +1,38 @@
 [
   {
-    "name": "an unproven window is not treated as empty",
+    "name": "the inventory is every process, not just recognized agents",
     "file": "agent_ctl.py",
-    "find": "        elif window_proof is None:\n",
-    "replace": "        elif False:\n",
-    "test": "tests.test_stop_blast_radius.SharedWindow.test_unprovable_proc_scan_does_not_fall_through_to_close"
+    "find": "    return [i for i in identities if i.get(\"pid\") != terminal_pid]\n",
+    "replace": "    return [i for i in identities if i.get(\"pid\") != terminal_pid and is_valid_agent_process(i.get(\"pid\"))]\n",
+    "test": "tests.test_stop_blast_radius.UnrelatedWorkInTheWindow.test_unrelated_shell_in_another_tab_keeps_the_window_open"
   },
   {
-    "name": "an empty /proc scan is not proof",
+    "name": "an empty /proc scan is not a proven empty inventory",
     "file": "agent_ctl.py",
-    "find": "    if not entries:\n",
-    "replace": "    if False:\n",
-    "test": "tests.test_stop_blast_radius.SharedWindow.test_helper_never_uses_an_empty_list_for_unknown"
+    "find": "    if not entries:\n        # /proc is never empty on a live host: an empty scan is a failed scan,\n        # never proof that the window holds nothing.\n        return None\n",
+    "replace": "    if not entries:\n        return []\n",
+    "test": "tests.test_stop_blast_radius.UnknownProvenance.test_inventory_helper_returns_none_for_a_failed_scan"
   },
   {
-    "name": "window close requires no other agent session",
+    "name": "a non-direct session is unknown provenance, not a direct payload",
     "file": "agent_ctl.py",
-    "find": "        elif other_sessions:\n",
-    "replace": "        elif False:\n",
-    "test": "tests.test_stop_blast_radius.SharedWindow.test_two_agents_in_one_window_signal_one_and_leave_the_window_open"
+    "find": "    if parent != terminal_pid:\n        return False, (\"window provenance is unknown: the session is not the window's \"\n",
+    "replace": "    if False:\n        return False, (\"window provenance is unknown: the session is not the window's \"\n",
+    "test": "tests.test_stop_blast_radius.UnknownProvenance.test_window_not_owned_by_the_session_is_not_closed"
+  },
+  {
+    "name": "a terminal that owns several windows cannot prove this window",
+    "file": "agent_ctl.py",
+    "find": "    if len(owned) != 1:\n        return False, (\"window provenance is unknown: the terminal process owns \"\n",
+    "replace": "    if False:\n        return False, (\"window provenance is unknown: the terminal process owns \"\n",
+    "test": "tests.test_stop_blast_radius.UnknownProvenance.test_terminal_that_owns_several_windows_cannot_prove_ownership"
+  },
+  {
+    "name": "a process that appears after the proof blocks the close",
+    "file": "agent_ctl.py",
+    "find": "    foreign = [i for i in inventory if allowed.get(i.get(\"pid\")) != i.get(\"starttime\")]\n    if foreign:\n        return False, (\"window is not exclusive: another process appeared in it — \"\n",
+    "replace": "    foreign = [i for i in inventory if allowed.get(i.get(\"pid\")) != i.get(\"starttime\")]\n    if False:\n        return False, (\"window is not exclusive: another process appeared in it — \"\n",
+    "test": "tests.test_stop_blast_radius.UnrelatedWorkInTheWindow.test_a_job_that_appears_after_the_proof_still_blocks_the_close"
   },
   {
     "name": "a failed root signal never closes the window",
@@ -28,17 +42,10 @@
     "test": "tests.test_stop_blast_radius.SignallingSkipped.test_root_send_failure_is_not_a_window_kill"
   },
   {
-    "name": "window sessions are matched by address, not just by GUI ancestry",
+    "name": "the legacy address-only path never claims a window was closed",
     "file": "agent_ctl.py",
-    "find": "        if client.get(\"address\") == window_address:\n",
-    "replace": "        if client:\n",
-    "test": "tests.test_stop_blast_radius.SharedWindow.test_separate_windows_of_one_gui_can_still_close_the_selected_one"
-  },
-  {
-    "name": "successful signal is reported as signalled",
-    "file": "agent_ctl.py",
-    "find": "                  \"skipped_pids\": skipped, \"signalled\": True, \"status\": \"signalled\",\n",
-    "replace": "                  \"skipped_pids\": skipped, \"signalled\": False, \"status\": \"skipped\",\n",
-    "test": "tests.test_stop_blast_radius.SingleSession.test_single_agent_terminal_is_signalled_and_closed"
+    "find": "                \"signalled\": True, \"status\": \"signalled\", \"window_closed\": False,\n                \"window_close_skipped\": (\"no recorded terminal identity; the plugin cannot \"\n",
+    "replace": "                \"signalled\": True, \"status\": \"signalled\", \"window_closed\": True,\n                \"window_close_skipped\": (\"no recorded terminal identity; the plugin cannot \"\n",
+    "test": "tests.test_stop_blast_radius.LegacyAddressPath.test_address_only_stop_signals_but_never_closes"
   }
 ]
