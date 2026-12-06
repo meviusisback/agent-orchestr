@@ -1,0 +1,30 @@
+[
+  {
+    "name": "window close requires no other agent session",
+    "file": "agent_ctl.py",
+    "find": "        elif other_sessions:\n",
+    "replace": "        elif False:\n",
+    "test": "tests.test_stop_blast_radius.SharedWindow.test_two_agents_in_one_window_signal_one_and_leave_the_window_open"
+  },
+  {
+    "name": "a failed root signal never closes the window",
+    "file": "agent_ctl.py",
+    "find": "        if root_pid not in killed:\n",
+    "replace": "        if False:\n",
+    "test": "tests.test_stop_blast_radius.SignallingSkipped.test_root_send_failure_is_not_a_window_kill"
+  },
+  {
+    "name": "window sessions are matched by address, not just by GUI ancestry",
+    "file": "agent_ctl.py",
+    "find": "        if client and client.get(\"address\") == window_address:\n",
+    "replace": "        if client:\n",
+    "test": "tests.test_stop_blast_radius.SharedWindow.test_separate_windows_of_one_gui_can_still_close_the_selected_one"
+  },
+  {
+    "name": "successful signal is reported as signalled",
+    "file": "agent_ctl.py",
+    "find": "                  \"skipped_pids\": skipped, \"signalled\": True, \"status\": \"signalled\",\n",
+    "replace": "                  \"skipped_pids\": skipped, \"signalled\": False, \"status\": \"skipped\",\n",
+    "test": "tests.test_stop_blast_radius.SingleSession.test_single_agent_terminal_is_signalled_and_closed"
+  }
+]

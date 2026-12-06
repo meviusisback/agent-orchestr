@@ -53,6 +53,10 @@ Panel {
   property string selectedFilter: "all" // "all" | "working" | "idle"
   property string lastFocusedPane: ""
   property string killError: ""
+  // A Stop that signalled the agent but deliberately left its window open
+  // (shared terminal, stale identity, skipped signal) is not a failure, but
+  // it must not look like "the window disappeared" either.
+  property string killNotice: ""
 
   // herdr-core status churns ('done' flips to idle as soon as the user looks),
   // so a conditional tab can vanish under the pointer: the list then showed
@@ -118,6 +122,7 @@ Panel {
 
   function footerHint() {
     if (root.killError) return "Terminate failed: " + root.killError
+    if (root.killNotice) return root.killNotice
     var problems = root.peerProblems()
     if (problems > 0) {
       // Short enough to fit at the user's base-size 14: the longer wording
@@ -189,6 +194,7 @@ Panel {
   function killTarget(paneId) {
     if (!paneId) return
     root.killError = ""
+    root.killNotice = ""
     killProc.command = root.cliArgv("kill", paneId)
     killProc.running = true
   }
@@ -323,8 +329,15 @@ Panel {
         try {
           var res = JSON.parse(text || "{}")
           root.killError = res.ok ? "" : String(res.error || "terminate failed")
+          // The collector distinguishes signalled / skipped / gone and says
+          // when it left the window open. Render that instead of implying a
+          // clean stop when the selected process was not signalled.
+          root.killNotice = (res.ok && res.window_closed === false && res.window_close_skipped)
+            ? "Stopped; window left open: " + String(res.window_close_skipped)
+            : ""
         } catch (e) {
           root.killError = "terminate produced no usable reply"
+          root.killNotice = ""
         }
         root.fetchStatus()
       }

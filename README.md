@@ -114,6 +114,8 @@ then merge its `PreToolUse`, `UserPromptSubmit`, `Notification`, `Stop`, `Subage
 
 `agent_ctl.py` collects every source into one JSON snapshot per tick — local processes/terminals, Herdr sockets, T3 Code state (`statev2.sqlite`, read-only `?mode=ro` with ownership/symlink/confinement checks), OMP sessions, Hermes databases (read-only `?mode=ro`), Claude hook files (trusted only with a known status + fresh timestamp), Grok roster/events through one guarded reader (ownership, symlink, size and budget checks; anything planted degrades to "no detail", never a wrong card) — and `Panel.qml` renders bar and cards from it. Prompts, detail lines and error text pass secret redaction (API keys, tokens, the peer key itself) before they reach the panel; terminal and tab titles are displayed exactly as the terminal sets them. Everything renders as `Text.PlainText`, never rich text; peer transport uses `http.client` with the system CA bundle, bounded responses and a watchdog deadline per peer. The Orca probe carries one wall-clock budget per tick, clamped under the panel's 18 s watchdog with time held back for its own cleanup. Each probe records its own process group in a validated, owner-only `$XDG_RUNTIME_DIR` file (one record per collector, keyed by pid **and** start time, so a recycled pid cannot clobber an unreaped record); the next probe reaps only groups whose collector is gone, never a live sibling probe's in-flight group. A zero exit with empty or unparseable output still counts as a failed call whose helpers are killed, while a well-formed non-success reply is a clean teardown that serves last-known-good without touching a runtime helper.
 
+**Stop blast radius:** a card's ✕ signals only that agent's verified process tree through pidfds. It closes the terminal window only when the window holds no other agent session and the live window still proves it is the recorded terminal (pid plus start time). When signalling is refused or skipped — pidfd unavailable, identity mismatch, process gone — the reply says `status: "skipped"` or `"gone"` and the window is left open; a successful stop reports `signalled: true`, `window_closed`, and `window_close_skipped` when the window was deliberately kept.
+
 Verify with the hermetic suites (no network, no `hyprctl`, no real `~/.grok`, `~/.hermes` or `~/.t3`; the peer suite serving only a loopback `http.server`):
 
 ```bash
@@ -125,6 +127,7 @@ The per-file commands remain useful for narrowing a failure:
 ```bash
 python3 tests/test_grok_sessions.py       # Grok collector fixtures
 python3 tests/test_kill_target.py         # target verification, all patched
+python3 tests/test_stop_blast_radius.py   # Stop blast radius: shared windows, skipped signals
 python3 tests/test_peer_sources.py        # peer parser, confined reader, transport guards
 python3 tests/test_claude_hook_argv.py
 python3 tests/test_discovery_regression.py

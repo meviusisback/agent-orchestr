@@ -43,8 +43,9 @@ TERM_PID = 500
 class FakeProcTable:
     """Minimal /proc: pid -> (state, ppid, starttime, cmd)."""
 
-    def __init__(self, entries):
+    def __init__(self, entries, cwds=None):
         self.entries = dict(entries)
+        self.cwds = dict(cwds or {})
 
     def stat_fields(self, pid):
         entry = self.entries.get(int(pid))
@@ -64,7 +65,7 @@ class FakeProcTable:
         state, ppid, _starttime, cmd = entry
         argv = cmd.split(" ")
         return {"pid": int(pid), "ppid": ppid, "state": state,
-                "cmd": cmd, "argv": argv, "cwd": "/tmp"}
+                "cmd": cmd, "argv": argv, "cwd": self.cwds.get(int(pid), "/tmp")}
 
     def glob(self, pattern):
         if pattern != "/proc/[0-9]*":
@@ -84,10 +85,12 @@ class IdentityCase(unittest.TestCase):
             401: ("S", 301, 113, "node tool"),
             202: ("S", TERM_PID, 222, "claude"),
             900: ("S", 1, 333, "claude"),
-        })
+        }, cwds={201: "/tmp/repo-a", 202: "/tmp/repo-b"})
         self.clients = [
-            {"address": "0xaaa", "pid": TERM_PID, "class": "com.mitchellh.ghostty"},
-            {"address": "0xbbb", "pid": TERM_PID, "class": "com.mitchellh.ghostty"},
+            {"address": "0xaaa", "pid": TERM_PID, "class": "com.mitchellh.ghostty",
+             "title": "repo-a"},
+            {"address": "0xbbb", "pid": TERM_PID, "class": "com.mitchellh.ghostty",
+             "title": "repo-b"},
         ]
         self.signalled = []
         self.signalled_identities = []
