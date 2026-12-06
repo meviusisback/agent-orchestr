@@ -22,6 +22,7 @@ import pwd
 import re
 import signal
 import selectors
+import shlex
 import shutil
 import ssl
 import threading
@@ -1469,8 +1470,11 @@ def redact_secrets(text: str) -> str:
     t = re.sub(r"\b(xapp-\d+-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{6,}\b", r"\1…[REDACTED]", t)
     # AWS Access Key IDs
     t = re.sub(r"\b(AKIA[0-9A-Z]{4})[0-9A-Z]{12}\b", r"\1…[REDACTED]", t)
-    # PEM private-key blocks and three-segment JWTs
-    t = re.sub(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----", "[PRIVATE KEY REDACTED]", t)
+    # PEM/PGP private-key blocks and three-segment JWTs. A complete block is
+    # matched up to 256 KiB; an unclosed or larger block is redacted from its
+    # BEGIN marker onward, so a 5000-character key is never left in clear.
+    t = re.sub(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,262144}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", "[PRIVATE KEY REDACTED]", t)
+    t = re.sub(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*", "[PRIVATE KEY REDACTED]", t)
     t = re.sub(r"\b(eyJ[a-zA-Z0-9_-]{10,})\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b", r"\1…[REDACTED]", t)
     # Bearer tokens
     t = re.sub(r"(Bearer\s+)[a-zA-Z0-9._~+/-]{16,}", r"\1[REDACTED]", t, flags=re.IGNORECASE)
@@ -3582,6 +3586,10 @@ def shorten_path(path: str) -> str:
 # be collected here.
 
 ORCA_CLI_ENV = "ORCA_CLI_PATH"
+# The CLI child gets this PATH no matter what the caller's PATH is. A shebang
+# like `#!/usr/bin/env bash` then resolves bash here, not from a substituted
+# earlier PATH entry.
+ORCA_CLI_SAFE_PATH = "/usr/bin:/bin"
 # Known install locations, including the shim Orca itself puts on PATH on this
 # platform. PATH itself is not trusted; the path it resolves to is checked.
 _ORCA_CLI_KNOWN_PATHS = (
@@ -3629,9 +3637,15 @@ def _orca_cli_chain_trusted(path: str,
         current = parent
 
 
-def _orca_cli_trusted_executable(path: str,
-                                 ancestor_uids: Optional[Sequence[int]] = None) -> Optional[str]:
-    """Resolve `path` and return it only when it is a trusted executable."""
+def _orca_cli_trusted_uids(ancestor_uids: Optional[Sequence[int]]) -> Tuple[int, ...]:
+    """File owners accepted for the CLI: root plus this uid, or the injected set."""
+    return ((0, os.geteuid())
+            if ancestor_uids is None else tuple(ancestor_uids))
+
+
+def _orca_cli_file_trusted(path: str,
+                           ancestor_uids: Optional[Sequence[int]] = None) -> Optional[str]:
+    """Resolve `path` to a trusted regular executable file, else None."""
     if not path or not os.path.isabs(path):
         return None
     try:
@@ -3646,7 +3660,7 @@ def _orca_cli_trusted_executable(path: str,
         return None
     if not stat.S_ISREG(info.st_mode):
         return None
-    if info.st_uid not in (0, os.geteuid()):
+    if info.st_uid not in _orca_cli_trusted_uids(ancestor_uids):
         return None
     if stat.S_IMODE(info.st_mode) & 0o022:
         return None
@@ -3655,6 +3669,95 @@ def _orca_cli_trusted_executable(path: str,
     if not _orca_cli_chain_trusted(real, ancestor_uids):
         return None
     return real
+
+
+def _orca_cli_shebang_trusted(real: str,
+                              ancestor_uids: Optional[Sequence[int]] = None) -> bool:
+    """True for an ELF executable or a script with a trusted absolute interpreter.
+
+    A script's shebang must name an absolute interpreter, and that interpreter
+    must pass the same file trust check. For the common `#!/usr/bin/env bash`
+    form the command after `env` is resolved only through ORCA_CLI_SAFE_PATH;
+    the child is also launched with that fixed PATH, so a hostile `bash`
+    earlier on the caller's PATH can neither validate nor run.
+    """
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        head = os.read(fd, 512)
+    finally:
+        os.close(fd)
+    if head.startswith(b"\x7fELF"):
+        return True
+    if not head.startswith(b"#!"):
+        return False
+    first_line = head.split(b"\n", 1)[0][2:].decode("utf-8", errors="replace").strip()
+    try:
+        parts = shlex.split(first_line)
+    except ValueError:
+        return False
+    if not parts:
+        return False
+    interpreter = parts[0]
+    if not os.path.isabs(interpreter):
+        return False
+    if _orca_cli_file_trusted(interpreter, ancestor_uids) is None:
+        return False
+    if os.path.basename(interpreter) != "env":
+        return True
+    command = ""
+    for arg in parts[1:]:
+        if arg in ("-S", "-i", "-0", "-v", "--"):
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", arg):
+            continue
+        if arg.startswith("-"):
+            continue
+        command = arg
+        break
+    if not command:
+        return False
+    if os.path.isabs(command):
+        return _orca_cli_file_trusted(command, ancestor_uids) is not None
+    if os.sep in command:
+        return False
+    found = shutil.which(command, path=ORCA_CLI_SAFE_PATH)
+    return bool(found and _orca_cli_file_trusted(found, ancestor_uids))
+
+
+def _orca_cli_trusted_executable(path: str,
+                                 ancestor_uids: Optional[Sequence[int]] = None) -> Optional[str]:
+    """Resolve `path` and return it only when it is a trusted executable.
+
+    Both ELF binaries and scripts are accepted; scripts must pass the shebang
+    rule in `_orca_cli_shebang_trusted`.
+    """
+    real = _orca_cli_file_trusted(path, ancestor_uids)
+    if real is None:
+        return None
+    if not _orca_cli_shebang_trusted(real, ancestor_uids):
+        return None
+    return real
+
+
+def _orca_cli_exec_env() -> Dict[str, str]:
+    """Explicit child environment with a fixed absolute PATH.
+
+    Copying the rest preserves what the runtime legitimately needs (HOME,
+    XDG_RUNTIME_DIR, display/session values); the PATH override plus dropping
+    shell startup hooks is what stops the caller's PATH from choosing the
+    interpreter of a validated script.
+    """
+    env = dict(os.environ)
+    env["PATH"] = ORCA_CLI_SAFE_PATH
+    for name in ("BASH_ENV", "ENV", "CDPATH"):
+        env.pop(name, None)
+    return env
 
 
 def resolve_orca_cli(override: Optional[str] = None,
@@ -3719,7 +3822,7 @@ _ORCA_READ_DEGRADED = ""
 # Non-empty when no trusted orca CLI could be spawned. This is a distinct
 # failure from a DB read: the state DB may be fine while the terminal roster
 # (such as `orca:term:` cards) is missing, so the footer must say so.
-_ORCA_CLI_DEGRADED = ""
+_ORCA_CLI_REFUSAL = ""
 
 # Map an Orca terminal to a known agent type from its cleaned title. Titles
 # like "Hermes", "OMP" or "Pi" are set by Orca's own tab-title detection.
@@ -4581,10 +4684,10 @@ def _orca_cli_for_spawn() -> Tuple[str, str]:
     return resolve_orca_cli()
 
 
-def _orca_cli_degraded(reason: str) -> None:
+def _orca_cli_refusal(reason: str) -> None:
     """Record why the CLI was refused (empty clears it for the footer)."""
-    global _ORCA_CLI_DEGRADED
-    _ORCA_CLI_DEGRADED = str(reason or "")[:160]
+    global _ORCA_CLI_REFUSAL
+    _ORCA_CLI_REFUSAL = str(reason or "")[:160]
 
 
 def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
@@ -4677,13 +4780,13 @@ def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
     if not cli:
         print(f"agent_ctl: orca CLI refused ({cli_refusal}); skipping Orca terminal scan",
               file=sys.stderr)
-        _orca_cli_degraded(cli_refusal or "no trusted orca executable")
+        _orca_cli_refusal(cli_refusal or "no trusted orca executable")
         _ORCA_CACHE["failed_ts"] = time.monotonic()
         _ORCA_CACHE["failed_tick"] = _ORCA_CACHE["tick"]
         return _ORCA_CACHE["terminals"]
     # A resolved CLI is a clean probe start; clear a refusal left by an earlier
     # tick so the footer does not keep claiming the roster is missing.
-    _orca_cli_degraded("")
+    _orca_cli_refusal("")
 
     # Clamp to the tick, then hold back what the teardown needs. A probe
     # admitted below the floor could reach the panel's watchdog while still
@@ -4709,6 +4812,7 @@ def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=_orca_cli_exec_env(),
             start_new_session=True,
             preexec_fn=_orca_child_preexec(parent_pid),
         )
@@ -5772,10 +5876,13 @@ def normalize_orca_provider(provider: Any) -> Tuple[str, str]:
         raw = "opencode"
     elif raw == "antigravity":
         raw = "agy"
-    elif raw == "pi":
-        raw = "omp"
+    # `pi` is its own provider in Orca's records. Do NOT collapse it into
+    # `omp`: the two are separate tools, and an owner-reported roster showed
+    # 19 live `pi` sessions wearing the OMP label next to 12 older real `omp`
+    # sessions. The terminal-title heuristic aliases are separate and unchanged.
     displays = {
         "omp": "OMP",
+        "pi": "Pi",
         "opencode": "OpenCode",
         "agy": "Agy",
         "claude": "Claude",
@@ -7725,7 +7832,7 @@ def fetch_all_agents() -> Dict[str, Any]:
         "orca_skipped_records": _ORCA_DB_SKIPPED,
         "orca_skipped_capped": _ORCA_RECORD_COUNT_CAPPED,
         "orca_read_degraded": _ORCA_READ_DEGRADED,
-        "orca_cli_degraded": _ORCA_CLI_DEGRADED,
+        "orca_cli_refusal": _ORCA_CLI_REFUSAL,
         "summary": {
             "total": total,
             "working": working_count,
@@ -8942,7 +9049,7 @@ def dump_status_json(data: Dict[str, Any]) -> str:
         "orca_skipped_records": _bounded_number(payload.get("orca_skipped_records") or 0),
         "orca_skipped_capped": bool(payload.get("orca_skipped_capped", False)),
         "orca_read_degraded": _clip_text(payload.get("orca_read_degraded"), 120),
-        "orca_cli_degraded": _clip_text(payload.get("orca_cli_degraded"), 160),
+        "orca_cli_refusal": _clip_text(payload.get("orca_cli_refusal"), 160),
         "summary": counts,
         "agents": [],
         "workspaces": [],

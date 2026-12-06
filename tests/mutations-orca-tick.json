@@ -285,9 +285,16 @@
   {
     "name": "orca binary owner must be this uid or root",
     "file": "agent_ctl.py",
-    "find": "    if info.st_uid not in (0, os.geteuid()):\n        return None\n",
+    "find": "    if info.st_uid not in _orca_cli_trusted_uids(ancestor_uids):\n        return None\n",
     "replace": "    if False:\n        return None\n",
     "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_foreign_owned_binary_is_refused"
+  },
+  {
+    "name": "CLI child receives the fixed PATH",
+    "file": "agent_ctl.py",
+    "find": "            env=_orca_cli_exec_env(),\n",
+    "replace": "            env=dict(os.environ),\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_script_with_env_shebang_uses_the_fixed_path"
   },
   {
     "name": "orca binary must not be group/other writable",
@@ -320,22 +327,22 @@
   {
     "name": "CLI refusal is recorded for the footer",
     "file": "agent_ctl.py",
-    "find": "        _orca_cli_degraded(cli_refusal or \"no trusted orca executable\")\n",
+    "find": "        _orca_cli_refusal(cli_refusal or \"no trusted orca executable\")\n",
     "replace": "        pass\n",
     "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_world_writable_absolute_binary_is_refused"
   },
   {
     "name": "snapshot carries the CLI refusal reason",
     "file": "agent_ctl.py",
-    "find": "        \"orca_cli_degraded\": _ORCA_CLI_DEGRADED,\n",
-    "replace": "        \"orca_cli_degraded\": \"\",\n",
+    "find": "        \"orca_cli_refusal\": _ORCA_CLI_REFUSAL,\n",
+    "replace": "        \"orca_cli_refusal\": \"\",\n",
     "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_snapshot_carries_the_orca_skipped_count_and_read_reason"
   },
   {
     "name": "fallback keeps the CLI refusal reason",
     "file": "agent_ctl.py",
-    "find": "        \"orca_cli_degraded\": _clip_text(payload.get(\"orca_cli_degraded\"), 160),\n",
-    "replace": "        \"orca_cli_degraded\": \"\",\n",
+    "find": "        \"orca_cli_refusal\": _clip_text(payload.get(\"orca_cli_refusal\"), 160),\n",
+    "replace": "        \"orca_cli_refusal\": \"\",\n",
     "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_dump_status_json_fallback_keeps_the_capped_flag"
   },
   {

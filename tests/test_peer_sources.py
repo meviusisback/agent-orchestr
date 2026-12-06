@@ -470,6 +470,12 @@ class RedactionShapes(unittest.TestCase):
             "jwt": "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12,
             "pem": ("-----BEGIN RSA PRIVATE KEY-----\n"
                     + "MIIEprivatebody" + "\n" + "-----END RSA PRIVATE KEY-----"),
+            "pem-large": ("-----BEGIN RSA PRIVATE KEY-----\n"
+                          + "MIIE" + "a" * 5000 + "\n"
+                          + "-----END RSA PRIVATE KEY-----"),
+            "pgp": ("-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+                    + "lQOYB" + "a" * 40 + "\n"
+                    + "-----END PGP PRIVATE KEY BLOCK-----"),
         }
         for label, secret in shapes.items():
             with self.subTest(label):
@@ -483,6 +489,7 @@ class RedactionShapes(unittest.TestCase):
     def test_identifier_shaped_text_is_not_redacted(self):
         identifiers = (
             "pypi-mirror-metadata-yaml",
+            "pypi-scikit-learn-package",
             "glpat-format-documentation",
             "xoxb-configuration-value",
             "xapp-handler-registry-v2",
