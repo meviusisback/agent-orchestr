@@ -32,7 +32,8 @@ exec "%s" "$@"
 """
 
 
-@unittest.skipUnless(shutil.which("jq"), "jq not installed")
+@unittest.skipUnless(shutil.which("jq"), "jq not installed (hook argv test needs jq)")
+@unittest.skipUnless(shutil.which("bash"), "bash not installed (hook argv test needs bash)")
 class TestClaudeHookArgvHygiene(unittest.TestCase):
     def _run_hook(self, notification):
         tmp = tempfile.mkdtemp(prefix="hookargv-")

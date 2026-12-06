@@ -25,6 +25,32 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+
+def _private_home_or_skip() -> str:
+    """A writable $HOME owned by this uid, or a loud host-capability skip.
+
+    The Claude hook status reader applies the confined-file recipe to a
+    directory under `$HOME`; the fixture must sit under a private, user-owned
+    home so the ancestor trust walk is meaningful. A read-only or foreign-owned
+    home cannot exercise the reader; that is a host limitation.
+    """
+    home = os.path.expanduser("~")
+    try:
+        st = os.stat(home)
+    except OSError as exc:
+        raise unittest.SkipTest(
+            f"Claude hook status tests need a writable private $HOME; "
+            f"cannot stat {home!r}: {exc}")
+    if st.st_uid != os.getuid():
+        raise unittest.SkipTest(
+            "Claude hook status tests need a $HOME owned by this uid; "
+            f"{home!r} is uid {st.st_uid}, current uid {os.getuid()}")
+    if not os.access(home, os.W_OK | os.X_OK):
+        raise unittest.SkipTest(
+            "Claude hook status tests create a 0600 fixture under $HOME and rely on "
+            f"the confined reader's ancestor trust; {home!r} is not writable")
+    return home
+
 # Load from source, with HOME pointed at a scratch dir before import so no
 # module constant can bind to the real profile.
 _saved_home = os.environ.get("HOME")
@@ -46,9 +72,13 @@ class PeerHeaderDeadline(unittest.TestCase):
     def test_dribbled_headers_cannot_outlive_the_deadline(self):
         stop = threading.Event()
         listener = socket.socket()
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
+        self.addCleanup(listener.close)
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+        except OSError as exc:
+            raise unittest.SkipTest(f"loopback sockets unavailable on this host: {exc}")
         port = listener.getsockname()[1]
         self.addCleanup(lambda: (stop.set(), listener.close()))
 
@@ -96,8 +126,8 @@ class PeerHeaderDeadline(unittest.TestCase):
 
 class ClaudeHookStatusReader(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="audit-hook-status-",
-                                    dir=os.path.expanduser("~"))
+        home = _private_home_or_skip()
+        self.dir = tempfile.mkdtemp(prefix="audit-hook-status-", dir=home)
         self.addCleanup(shutil.rmtree, self.dir, True)
         self._saved_dir = ac.CLAUDE_HOOK_STATUS_DIR
         ac.CLAUDE_HOOK_STATUS_DIR = self.dir

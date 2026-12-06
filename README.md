@@ -117,6 +117,12 @@ then merge its `PreToolUse`, `UserPromptSubmit`, `Notification`, `Stop`, `Subage
 Verify with the hermetic suites (no network, no `hyprctl`, no real `~/.grok`, `~/.hermes` or `~/.t3`; the peer suite serving only a loopback `http.server`):
 
 ```bash
+python3 -m unittest discover -s tests   # whole suite, run from the repo root
+```
+
+The per-file commands remain useful for narrowing a failure:
+
+```bash
 python3 tests/test_grok_sessions.py       # Grok collector fixtures
 python3 tests/test_kill_target.py         # target verification, all patched
 python3 tests/test_peer_sources.py        # peer parser, confined reader, transport guards
@@ -128,6 +134,8 @@ python3 tests/test_orca_cli_bounds.py      # Orca CLI bounds, tick budget, group
 python3 tests/test_audit_hardening.py      # peer header deadline, Claude hook status confined reads
 python3 tests/test_t3_agents.py            # T3 Code thread states, redaction, confinement, dedup, focus/kill
 ```
+
+Tests that need a host capability the sandbox cannot provide — a writable user-owned `$HOME` for the T3/Claude trust-walk fixtures, or a runtime directory whose ancestors are owned by root/this uid for the Orca journal — skip loudly with that reason instead of failing; the rest of the suite still runs.
 
 ## Removal
 

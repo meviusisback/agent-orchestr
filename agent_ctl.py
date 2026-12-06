@@ -7187,7 +7187,8 @@ def signal_agent_identities(identities: List[Dict[str, Any]]) -> Tuple[List[int]
     and is skipped. The fd pins the process, so the later
     `pidfd_send_signal` cannot land on a recycled pid. pidfd support is
     REQUIRED (Linux 5.3+, Python 3.9+): without it nothing is signalled,
-    exactly as `_signal_orca_group_member` does for Orca probes.
+    exactly as `_signal_orca_group_member` does for Orca probes. The ordering
+    relative to the Hyprland close is not the guard: this pidfd re-read is.
 
     Returns `(killed, skipped, refusal)`. A failure on the ROOT aborts the
     whole stop (refusal); a failure on a descendant only skips that member.
@@ -7312,9 +7313,12 @@ def kill_target(target_id: str) -> Dict[str, Any]:
         if refusal:
             return {"ok": False, "target_id": target_id, **refusal}
         root_pid = pids[0]
-        # Signal the verified tree BEFORE any Hyprland round-trip. The tree is
-        # already identity-checked and pinned by pidfd, so a slow or racy
-        # window lookup can no longer delay a bare numeric kill.
+        # Signal the verified tree. The protection is the pidfd re-read in
+        # signal_agent_identities(): each fd pins the process and its start
+        # time (and captured parent) is re-checked before the send. The
+        # Hyprland close below is merely ordered after the signal for
+        # readability; it is NOT the reuse guard, so do not simplify the
+        # re-read away on the assumption that this ordering protects it.
         tree = process_tree_identities(root_pid, identity.get("starttime"))
         killed, skipped, refusal = signal_agent_identities(tree)
         if refusal:
@@ -7368,6 +7372,9 @@ def kill_target(target_id: str) -> Dict[str, Any]:
                     "error": (f"Stop refused: {len(pids)} agent processes share this terminal "
                               "window; the card has no process identity to disambiguate them"),
                     "candidate_pids": pids}
+        # Legacy address-only path: no pidfd identity is available here, so
+        # this close-before-signal ordering is incidental, not a reuse guard.
+        # The per-session path above is the one that pins identity.
         close_hypr_window(addr, env)
         killed, err = signal_agent_pids(pids)
         if err:
