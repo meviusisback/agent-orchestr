@@ -7036,12 +7036,12 @@ def resolve_session_identity(identity: Dict[str, Any]) -> Tuple[List[int], Optio
     """Resolve a stored session identity to exactly one pid, or refuse.
 
     The refusal is structured and is the whole safety property: a missing pid,
-    a missing/zero start time, a dead process, a reused pid, a terminal-GUI
-    root or (defensively) an inconsistent match all return `( [], error )`.
-    There is no fallback to "every descendant of the terminal GUI process".
-    The duplicate-candidate branch is defensive: a pid plus start time names
-    one process, so production ambiguity is refused in the legacy
-    `terminal:addr:` path, where several agents can share a window.
+    a missing/zero start time, a dead process, a reused pid, a non-agent root
+    or (defensively) an inconsistent match all return `( [], error )`. There
+    is no fallback to "every descendant of the terminal GUI process". The
+    duplicate-candidate branch is defensive: a pid plus start time names one
+    process, so production ambiguity is refused in the legacy `terminal:addr:`
+    path, where several agents can share a window.
     """
     pid = identity.get("pid") if isinstance(identity, dict) else None
     starttime = identity.get("starttime") if isinstance(identity, dict) else None
@@ -7068,15 +7068,13 @@ def resolve_session_identity(identity: Dict[str, Any]) -> Tuple[List[int], Optio
         return [], {"code": "ambiguous-identity",
                     "error": (f"Stop refused: {len(candidates)} processes match the recorded "
                               f"identity for PID {pid}; refusing an ambiguous target")}
-    # A record that points at a terminal emulator would make its whole shared
-    # subtree the target again. Refuse it explicitly rather than walking it.
-    info = get_process_info(pid)
-    tokens = (info or {}).get("cmd", "").split()
-    first = os.path.basename(tokens[0]).lower() if tokens else ""
-    if first in KNOWN_TERMINALS or any(first.startswith(t + "-") for t in KNOWN_TERMINALS):
+    # Require a POSITIVE agent identity at the root: the argv/binary shape
+    # this plugin actually launches. A terminal GUI (or any same-uid process
+    # behind a wrapper) would otherwise hand its whole subtree to the signal.
+    if not is_valid_agent_process(pid):
         return [], {"code": "ambiguous-identity",
-                    "error": (f"Stop refused: PID {pid} is a terminal GUI process, "
-                              "not an agent session")}
+                    "error": (f"Stop refused: PID {pid} is not a recognized agent process; "
+                              "refusing to signal it or its subtree")}
     return candidates, None
 
 
@@ -7086,9 +7084,9 @@ def process_tree_identities(root_pid: int, root_starttime: Optional[int] = None,
 
     The tree is walked through /proc ppid only: no process name, class or
     terminal-GUI walk. The root keeps the CALLER's recorded start time (so a
-    recycled root is caught), while every child's start time is captured now.
-    `signal_agent_identities()` re-checks each pair immediately before the
-    signal, closing the exit-then-reuse window on children too.
+    recycled root is caught), while every child's start time and captured
+    ppid are recorded. `signal_agent_identities()` re-checks each pair after
+    opening its pidfd, before any signal is sent.
     """
     if not isinstance(root_pid, int) or root_pid <= 1:
         return []
@@ -7124,13 +7122,16 @@ def process_tree_identities(root_pid: int, root_starttime: Optional[int] = None,
         frontier = nxt
         depth += 1
     identities = []
+    parent_by_pid = {child: parent for parent, kids in children.items() for child in kids}
     for pid in tree:
         if pid == root_pid and isinstance(root_starttime, int) and root_starttime > 0:
             starttime = root_starttime
         else:
             starttime = _proc_starttime(pid)
         if starttime is not None:
-            identities.append({"pid": pid, "starttime": starttime})
+            identities.append({"pid": pid, "starttime": starttime,
+                               "root": pid == root_pid,
+                               "parent": None if pid == root_pid else parent_by_pid.get(pid)})
     return identities
 
 
@@ -7177,37 +7178,109 @@ def signal_agent_pids(pids: List[int]) -> Tuple[List[int], Optional[str]]:
     return killed, None
 
 
-def signal_agent_identities(identities: List[Dict[str, Any]]) -> Tuple[List[int], List[int], Optional[str]]:
-    """SIGTERM each (pid, start time) pair after re-reading the start time.
+def signal_agent_identities(identities: List[Dict[str, Any]]) -> Tuple[List[int], List[int], Optional[Dict[str, Any]]]:
+    """SIGTERM verified (pid, start time) pairs through pidfds.
 
-    A child can exit between the tree walk and the signal; its pid may then be
-    reused by an unrelated process. Re-reading field 22 immediately before
-    os.kill makes that signal a no-op (the pair is added to `skipped`). Zombies
-    are skipped for the same reason.
+    Every pidfd is opened and every identity re-read BEFORE the first signal:
+    a process that exited and had its pid recycled between resolution and this
+    point fails the start-time (and, for descendants, the captured-ppid) check
+    and is skipped. The fd pins the process, so the later
+    `pidfd_send_signal` cannot land on a recycled pid. pidfd support is
+    REQUIRED (Linux 5.3+, Python 3.9+): without it nothing is signalled,
+    exactly as `_signal_orca_group_member` does for Orca probes.
+
+    Returns `(killed, skipped, refusal)`. A failure on the ROOT aborts the
+    whole stop (refusal); a failure on a descendant only skips that member.
     """
-    killed = []
-    skipped = []
-    for ident in identities:
-        try:
+    if not identities:
+        return [], [], {"code": "session-gone",
+                        "error": "Stop refused: no live process matched the session identity"}
+    if _PIDFD_OPEN is None or _PIDFD_SEND is None:
+        return [], [i.get("pid") for i in identities], {
+            "code": "pidfd-unavailable",
+            "error": ("Stop refused: pidfd support is required to signal a verified "
+                      "process without a PID-reuse race"),
+        }
+    root = next((i for i in identities if i.get("root")), identities[0])
+    opened: List[Tuple[Dict[str, Any], int]] = []
+    skipped: List[int] = []
+    try:
+        # Open first, root first. Opening pins the exact process the numeric
+        # pid names at this instant; the start time below proves it is ours.
+        for ident in identities:
+            try:
+                pid = int(ident.get("pid"))
+            except (TypeError, ValueError):
+                continue
+            try:
+                fd = _PIDFD_OPEN(pid)
+            except ProcessLookupError:
+                skipped.append(pid)
+                if ident is root:
+                    return [], skipped, {
+                        "code": "session-gone",
+                        "error": f"Stop refused: session process {pid} is no longer running",
+                    }
+                continue
+            except OSError as e:
+                skipped.append(pid)
+                if ident is root:
+                    return [], skipped, {
+                        "code": "pidfd-unavailable",
+                        "error": f"Stop refused: cannot pin PID {pid}: {e}",
+                    }
+                continue
+            opened.append((ident, fd))
+
+        # Re-read every identity AFTER all fds exist and before any signal.
+        verified: List[Tuple[Dict[str, Any], int]] = []
+        for ident, fd in opened:
             pid = int(ident.get("pid"))
-            starttime = int(ident.get("starttime"))
-        except (TypeError, ValueError):
-            continue
-        if _proc_starttime(pid) != starttime:
-            skipped.append(pid)
-            continue
-        fields = _proc_stat_fields(pid)
-        if fields and fields[0] in (b"Z", b"X", b"x"):
-            skipped.append(pid)
-            continue
-        try:
-            os.kill(pid, signal.SIGTERM)
-            killed.append(pid)
-        except ProcessLookupError:
-            skipped.append(pid)
-        except Exception as e:
-            return killed, skipped, f"Cannot signal PID {pid}: {e}"
-    return killed, skipped, None
+            starttime = ident.get("starttime")
+            current = _proc_starttime(pid)
+            fields = _proc_stat_fields(pid)
+            reason = None
+            if current is None or fields is None:
+                reason = "gone"
+            elif current != starttime:
+                reason = "identity-mismatch"
+            elif fields[0] in (b"Z", b"X", b"x"):
+                reason = "gone"
+            else:
+                expected_parent = ident.get("parent")
+                if expected_parent is not None:
+                    try:
+                        actual_parent = int(fields[1])
+                    except (TypeError, ValueError):
+                        actual_parent = None
+                    if actual_parent != expected_parent:
+                        reason = "parent-changed"
+            if reason is not None:
+                skipped.append(pid)
+                if ident is root:
+                    return [], skipped, {
+                        "code": "session-gone" if reason == "gone" else "identity-mismatch",
+                        "error": (f"Stop refused: PID {pid} failed re-verification "
+                                  f"({reason}) before signalling"),
+                    }
+                continue
+            verified.append((ident, fd))
+
+        killed: List[int] = []
+        for ident, fd in verified:
+            pid = int(ident.get("pid"))
+            try:
+                _PIDFD_SEND(fd, signal.SIGTERM, None, 0)
+                killed.append(pid)
+            except (ProcessLookupError, PermissionError, OSError):
+                skipped.append(pid)
+        return killed, skipped, None
+    finally:
+        for _ident, fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def kill_target(target_id: str) -> Dict[str, Any]:
@@ -7239,11 +7312,18 @@ def kill_target(target_id: str) -> Dict[str, Any]:
         if refusal:
             return {"ok": False, "target_id": target_id, **refusal}
         root_pid = pids[0]
-        # Close only the window this session was found in, and only when the
-        # window still proves it is that window: Hyprland addresses are
-        # reusable, so the recorded terminal pid + start time must match too.
-        # A stale address or a missing terminal identity skips the close; it
-        # never widens or redirects the signal.
+        # Signal the verified tree BEFORE any Hyprland round-trip. The tree is
+        # already identity-checked and pinned by pidfd, so a slow or racy
+        # window lookup can no longer delay a bare numeric kill.
+        tree = process_tree_identities(root_pid, identity.get("starttime"))
+        killed, skipped, refusal = signal_agent_identities(tree)
+        if refusal:
+            return {"ok": False, "target_id": target_id, **refusal,
+                    "killed_pids": killed, "skipped_pids": skipped,
+                    "root_pid": root_pid}
+        # Close only after the signal, and only when the live client still
+        # proves it is the recorded terminal (pid + start time). An address
+        # alone is never enough: Hyprland reuses addresses.
         window_closed = False
         window_close_skipped = None
         addr = identity.get("window_address") or ""
@@ -7252,24 +7332,15 @@ def kill_target(target_id: str) -> Dict[str, Any]:
             if target_win:
                 win_pid = target_win.get("pid")
                 if isinstance(win_pid, int) and win_pid == root_pid:
-                    return {"ok": False, "target_id": target_id, "code": "ambiguous-identity",
-                            "error": ("Stop refused: the recorded identity is the terminal GUI "
-                                      "process shared by this window")}
-                if _terminal_identity_matches(target_win, identity.get("terminal_pid"),
-                                              identity.get("terminal_starttime")):
+                    window_close_skipped = ("window process is the session root; "
+                                            "not closing it by address")
+                elif _terminal_identity_matches(target_win, identity.get("terminal_pid"),
+                                                identity.get("terminal_starttime")):
                     close_hypr_window(addr, env)
                     window_closed = True
                 else:
                     window_close_skipped = ("recorded terminal identity does not match the "
                                             "window at this address")
-        # Kill the verified process and only its own children. Both the root
-        # and every child carry their own (pid, start time) pair, re-checked
-        # immediately before the signal.
-        tree = process_tree_identities(root_pid, identity.get("starttime"))
-        killed, skipped, err = signal_agent_identities(tree)
-        if err:
-            return {"ok": False, "error": err, "killed_pids": killed,
-                    "skipped_pids": skipped, "root_pid": root_pid}
         result = {"ok": True, "pane_id": target_id, "root_pid": root_pid,
                   "killed_pids": killed, "killed_pid": root_pid,
                   "skipped_pids": skipped, "window_closed": window_closed}

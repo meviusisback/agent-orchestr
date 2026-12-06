@@ -90,13 +90,40 @@ class IdentityCase(unittest.TestCase):
             {"address": "0xbbb", "pid": TERM_PID, "class": "com.mitchellh.ghostty"},
         ]
         self.signalled = []
+        self.signalled_identities = []
         self.closed = []
+        self._next_fd = 5000
+        self._fd_pid = {}
+        self._fd_start = {}
+        self.pidfd_open_hook = None
 
         def fake_kill(pid, sig):
             self.assertEqual(sig, signal.SIGTERM)
             self.signalled.append(pid)
 
-        def fake_close(addr, env=None):
+        def fake_pidfd_open(pid):
+            if self.pidfd_open_hook:
+                self.pidfd_open_hook(pid)
+            fields = self.procs.stat_fields(pid)
+            if fields is None:
+                raise ProcessLookupError(pid)
+            fd = self._next_fd
+            self._next_fd += 1
+            self._fd_pid[fd] = pid
+            self._fd_start[fd] = int(fields[19])
+            return fd
+
+        def fake_pidfd_send(fd, sig, info, flags):
+            self.assertEqual(sig, signal.SIGTERM)
+            pid = self._fd_pid[fd]
+            self.signalled.append(pid)
+            self.signalled_identities.append((pid, self._fd_start[fd]))
+
+        def fake_close(fd):
+            self._fd_pid.pop(fd, None)
+            self._fd_start.pop(fd, None)
+
+        def fake_close_window(addr, env=None):
             self.closed.append(addr)
             return True
 
@@ -106,8 +133,11 @@ class IdentityCase(unittest.TestCase):
             mock.patch.object(ac.glob, "glob", self.procs.glob),
             mock.patch.object(ac, "get_hypr_env", lambda: {}),
             mock.patch.object(ac, "get_hypr_clients", lambda: self.clients),
-            mock.patch.object(ac, "close_hypr_window", fake_close),
+            mock.patch.object(ac, "close_hypr_window", fake_close_window),
             mock.patch.object(ac.os, "kill", fake_kill),
+            mock.patch.object(ac, "_PIDFD_OPEN", fake_pidfd_open),
+            mock.patch.object(ac, "_PIDFD_SEND", fake_pidfd_send),
+            mock.patch.object(ac.os, "close", fake_close),
         ]
         for patcher in patches:
             patcher.start()
@@ -221,6 +251,74 @@ class StaleWindowAddress(IdentityCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(self.closed, [])
         self.assertFalse(res["window_closed"])
+
+
+class RootIdentity(IdentityCase):
+    def test_non_agent_root_is_refused_without_signalling(self):
+        # A same-uid non-agent (and any wrapper not matching the plugin's agent
+        # shape) must not hand its whole subtree to the signal.
+        self.procs.entries[700] = ("S", 1, 10, "sleep 60")
+        res = ac.kill_target(self.target(700, 10, "0xccc"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "ambiguous-identity")
+        self.assertIn("not a recognized agent", res["error"])
+        self.assertEqual(self.signalled, [])
+        self.assertEqual(self.closed, [])
+
+    def test_root_recycled_between_resolution_and_signal_is_not_signalled(self):
+        # The verified root exits and its pid is reused before the pidfd is
+        # opened. The start-time re-read under the fd must refuse, not signal.
+        def recycle(pid):
+            if pid == 201:
+                self.procs.entries[201] = ("S", TERM_PID, 999, "claude")
+                self.pidfd_open_hook = None
+
+        self.pidfd_open_hook = recycle
+        res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "identity-mismatch")
+        self.assertEqual(self.signalled, [])
+        self.assertEqual(self.closed, [])
+
+    def test_missing_pidfd_fails_closed(self):
+        with mock.patch.object(ac, "_PIDFD_OPEN", None):
+            res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "pidfd-unavailable")
+        self.assertEqual(self.signalled, [])
+        self.assertEqual(self.closed, [])
+
+    def test_window_lookup_cannot_redirect_an_already_pinned_signal(self):
+        # The old order spent a Hyprland round-trip before os.kill; recycling
+        # the pid during that lookup then sent the signal to the wrong
+        # process. The pid is pinned and signalled first now.
+        def recycle_on_window_lookup():
+            self.procs.entries[201] = ("S", TERM_PID, 999, "claude")
+            return self.clients
+
+        with mock.patch.object(ac, "get_hypr_clients", side_effect=recycle_on_window_lookup):
+            res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertTrue(res["ok"], res)
+        self.assertIn((201, 111), self.signalled_identities)
+        self.assertNotIn((201, 999), self.signalled_identities)
+
+    def test_window_close_happens_after_the_signals(self):
+        events = []
+
+        def send(fd, sig, info, flags):
+            self.assertEqual(sig, signal.SIGTERM)
+            events.append(("signal", self._fd_pid[fd]))
+
+        def close(addr, env=None):
+            events.append(("close", addr))
+            return True
+
+        with mock.patch.object(ac, "_PIDFD_SEND", side_effect=send), \
+             mock.patch.object(ac, "close_hypr_window", side_effect=close):
+            res = ac.kill_target(self.target(201, 111, "0xaaa"))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(events[-1], ("close", "0xaaa"))
+        self.assertTrue(all(kind == "signal" for kind, _v in events[:-1]))
 
 
 class ChildrenOfVerifiedPid(IdentityCase):
