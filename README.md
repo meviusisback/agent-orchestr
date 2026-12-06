@@ -8,7 +8,6 @@
 ![Linux](https://img.shields.io/badge/linux-supported-1793d1)
 
 ![Agent Orchestrator panel with agent cards](preview.png)
-![Agent Orchestrator feature overview](infographic.png)
 
 </div>
 
