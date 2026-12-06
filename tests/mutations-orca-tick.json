@@ -253,5 +253,61 @@
     "find": "    for sig in (signal.SIGTERM, signal.SIGKILL):\n        # Re-read the leader",
     "replace": "    for sig in (signal.SIGTERM,):\n        # Re-read the leader",
     "test": "tests.test_orca_cli_bounds.OrcaOrphanJournalCase.test_record_with_a_live_group_is_reaped"
+  },
+  {
+    "name": "PATH is never searched for the orca binary",
+    "file": "agent_ctl.py",
+    "find": "    for candidate in _ORCA_CLI_KNOWN_PATHS:\n",
+    "replace": "    for candidate in _ORCA_CLI_KNOWN_PATHS + tuple(\n            os.path.join(p, \"orca\") for p in (os.environ.get(\"PATH\") or \"\").split(os.pathsep)):\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_path_substituted_binary_is_never_searched"
+  },
+  {
+    "name": "orca override must be an absolute path",
+    "file": "agent_ctl.py",
+    "find": "    if not path or not os.path.isabs(path):\n        return None\n",
+    "replace": "    if not path:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_relative_override_is_refused"
+  },
+  {
+    "name": "orca binary must be a regular file",
+    "file": "agent_ctl.py",
+    "find": "    if not stat.S_ISREG(info.st_mode):\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_directory_and_plain_file_are_refused"
+  },
+  {
+    "name": "orca binary owner must be this uid or root",
+    "file": "agent_ctl.py",
+    "find": "    if info.st_uid not in (0, os.geteuid()):\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_foreign_owned_binary_is_refused"
+  },
+  {
+    "name": "orca binary must not be group/other writable",
+    "file": "agent_ctl.py",
+    "find": "    if stat.S_IMODE(info.st_mode) & 0o022:\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_world_writable_absolute_binary_is_refused"
+  },
+  {
+    "name": "orca binary must be executable",
+    "file": "agent_ctl.py",
+    "find": "    if not os.access(real, os.X_OK):\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_directory_and_plain_file_are_refused"
+  },
+  {
+    "name": "orca binary ancestors must be trusted too",
+    "file": "agent_ctl.py",
+    "find": "    if not _orca_cli_chain_trusted(real):\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_world_writable_parent_is_refused"
+  },
+  {
+    "name": "ORCA_CLI_PATH override is validated like the allowlist",
+    "file": "agent_ctl.py",
+    "find": "        trusted = _orca_cli_trusted_executable(explicit)\n",
+    "replace": "        trusted = explicit if os.path.isabs(str(explicit)) else None\n",
+    "test": "tests.test_orca_cli_bounds.OrcaCliTrustCase.test_override_is_validated_the_same_way"
   }
 ]

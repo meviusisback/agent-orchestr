@@ -14,7 +14,9 @@ leaving the CLI (and helpers it forked) alive to accumulate across retries.
 Run:  python3 tests/test_orca_cli_bounds.py
 """
 
+import contextlib
 import importlib.util
+import io
 import os
 import re
 import signal
@@ -446,6 +448,119 @@ class OrcaCliBoundsCase(unittest.TestCase):
         proc.kill()
         proc.wait(timeout=10)
         self.assertTrue(_wait_gone(pid), "CLI outlived its SIGKILLed collector")
+
+
+class OrcaCliTrustCase(unittest.TestCase):
+    """ORCA_CLI must be a trusted absolute executable, never a PATH lookup."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = self._tmp.name
+        self.marker = os.path.join(self.dir, "spawned")
+        self._saved_cli = ac.ORCA_CLI
+        self._saved_journal = ac._ORCA_JOURNAL_DIR
+        self.addCleanup(setattr, ac, "ORCA_CLI", self._saved_cli)
+        self.addCleanup(setattr, ac, "_ORCA_JOURNAL_DIR", self._saved_journal)
+        ac.ORCA_CLI = ""
+        ac._ORCA_JOURNAL_DIR = self.dir
+        stale = time.monotonic() - ac._ORCA_CACHE_TTL - 1.0
+        ac._ORCA_CACHE.update({
+            "ts": stale, "failed_ts": stale, "terminals": [],
+            "failed_tick": -1, "tick": ac._ORCA_CACHE["tick"] + 1,
+        })
+
+    def _write_orca(self, *, name="orca", mode=0o755, bindir=None):
+        target_dir = bindir or self.dir
+        os.makedirs(target_dir, exist_ok=True)
+        path = os.path.join(target_dir, name)
+        with open(path, "w") as f:
+            f.write(f"#!{sys.executable}\n")
+            f.write("import pathlib, sys\n")
+            f.write(f"pathlib.Path({self.marker!r}).write_text('spawned')\n")
+            f.write("sys.stdout.write('{\"ok\": true, \"result\": {\"terminals\": []}}')\n")
+            f.write("sys.stdout.flush()\n")
+        os.chmod(path, mode)
+        return path
+
+    def _query_refuses(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(ac.query_orca_terminals(timeout=1.0), [])
+        self.assertIn("refused", err.getvalue())
+        self.assertFalse(os.path.exists(self.marker),
+                         "an untrusted binary was executed")
+
+    def test_path_substituted_binary_is_never_searched(self):
+        """A same-named executable earlier in PATH must not become the CLI."""
+        bindir = os.path.join(self.dir, "path-bin")
+        self._write_orca(bindir=bindir)
+        with mock.patch.object(ac, "_ORCA_CLI_KNOWN_PATHS", ()), \
+             mock.patch.dict(os.environ, {"PATH": bindir}, clear=False):
+            os.environ.pop(ac.ORCA_CLI_ENV, None)
+            path, reason = ac.resolve_orca_cli()
+            self.assertEqual(path, "")
+            self.assertIn("no trusted", reason)
+            self._query_refuses()
+
+    def test_world_writable_absolute_binary_is_refused(self):
+        """An explicit absolute path still has to pass the owner/mode check."""
+        path = self._write_orca(mode=0o777)
+        resolved, reason = ac.resolve_orca_cli(path)
+        self.assertEqual(resolved, "")
+        self.assertIn("not a trusted executable", reason)
+        ac.ORCA_CLI = path
+        self._query_refuses()
+
+    def test_override_is_validated_the_same_way(self):
+        """ORCA_CLI_PATH is an explicit override, not a bypass."""
+        path = self._write_orca(mode=0o777)
+        with mock.patch.dict(os.environ, {ac.ORCA_CLI_ENV: path}, clear=False):
+            resolved, reason = ac.resolve_orca_cli()
+        self.assertEqual(resolved, "")
+        self.assertIn("not a trusted executable", reason)
+
+    def test_relative_override_is_refused(self):
+        path = self._write_orca()
+        # Relative to the CURRENT directory, so it resolves to a real trusted
+        # file if the isabs guard is removed rather than failing on a bad path.
+        relative = os.path.relpath(path)
+        self.assertFalse(os.path.isabs(relative))
+        resolved, reason = ac.resolve_orca_cli(relative)
+        self.assertEqual(resolved, "")
+        self.assertIn("not an absolute path", reason)
+
+    def test_directory_and_plain_file_are_refused(self):
+        directory = os.path.join(self.dir, "orca-dir")
+        os.makedirs(directory)
+        self.assertEqual(ac.resolve_orca_cli(directory)[0], "")
+        plain = self._write_orca(mode=0o644)
+        self.assertEqual(ac.resolve_orca_cli(plain)[0], "")
+
+    def test_foreign_owned_binary_is_refused(self):
+        path = self._write_orca()
+        with mock.patch.object(ac.os, "geteuid", return_value=os.getuid() + 1), \
+             mock.patch.object(ac, "_orca_cli_chain_trusted", return_value=True):
+            resolved, reason = ac.resolve_orca_cli(path)
+        self.assertEqual(resolved, "")
+        self.assertIn("not a trusted executable", reason)
+
+    def test_world_writable_parent_is_refused(self):
+        parent = os.path.join(self.dir, "open-dir")
+        os.makedirs(parent)
+        os.chmod(parent, 0o777)
+        path = self._write_orca(bindir=parent)
+        resolved, _reason = ac.resolve_orca_cli(path)
+        self.assertEqual(resolved, "", "a writable parent made the binary replaceable")
+
+    def test_trusted_absolute_binary_is_accepted_and_runs(self):
+        path = self._write_orca()
+        resolved, reason = ac.resolve_orca_cli(path)
+        self.assertEqual(reason, "")
+        self.assertEqual(resolved, os.path.realpath(path))
+        ac.ORCA_CLI = path
+        self.assertEqual(ac.query_orca_terminals(timeout=4.0), [])
+        self.assertTrue(os.path.exists(self.marker), "the trusted binary never ran")
 
 
 class OrcaTickDeadlineCase(OrcaCliBoundsCase):

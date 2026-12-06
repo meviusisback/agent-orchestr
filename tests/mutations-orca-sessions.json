@@ -320,5 +320,40 @@
     "find": "        \"orca_skipped_capped\": bool(payload.get(\"orca_skipped_capped\", False)),\n",
     "replace": "        \"orca_skipped_capped\": False,\n",
     "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_dump_status_json_fallback_keeps_the_capped_flag"
+  },
+  {
+    "name": "Google API keys are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(AIza[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{12,}\\b\", r\"\\1…[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "Slack tokens are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(xox[abposr]-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{12,}\\b\", r\"\\1…[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "Stripe short-token shapes are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b((?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{4})[a-zA-Z0-9]{10,}\\b\", r\"\\1…[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "GitLab/GitHub short-token shapes are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(glpat-[a-zA-Z0-9]{4})[a-zA-Z0-9_-]{12,}\\b\", r\"\\1…[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "Hugging Face/npm/PyPI short-token shapes are redacted",
+    "file": "agent_ctl.py",
+    "find": "    t = re.sub(r\"\\b(hf_[a-zA-Z0-9]{4})[a-zA-Z0-9]{12,}\\b\", r\"\\1…[REDACTED]\", t)\n",
+    "replace": "",
+    "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
   }
 ]

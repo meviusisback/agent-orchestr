@@ -1447,9 +1447,26 @@ def redact_secrets(text: str) -> str:
     t = re.sub(r"\b(sk-[a-zA-Z0-9_-]{8})[a-zA-Z0-9_-]{12,}\b", r"\1…[REDACTED]", t)
     # GitHub tokens
     t = re.sub(r"\b(ghp_[a-zA-Z0-9]{4})[a-zA-Z0-9]{16,}\b", r"\1…[REDACTED]", t)
+    t = re.sub(r"\b((?:gho|ghu|ghs|ghr)_[a-zA-Z0-9]{4})[a-zA-Z0-9]{12,}\b", r"\1…[REDACTED]", t)
     t = re.sub(r"\b(github_pat_[a-zA-Z0-9_]{4})[a-zA-Z0-9_]{16,}\b", r"\1…[REDACTED]", t)
+    # GitLab personal/project access tokens
+    t = re.sub(r"\b(glpat-[a-zA-Z0-9]{4})[a-zA-Z0-9_-]{12,}\b", r"\1…[REDACTED]", t)
+    # Stripe live/test secret and restricted keys
+    t = re.sub(r"\b((?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{4})[a-zA-Z0-9]{10,}\b", r"\1…[REDACTED]", t)
+    # Hugging Face / npm / PyPI tokens
+    t = re.sub(r"\b(hf_[a-zA-Z0-9]{4})[a-zA-Z0-9]{12,}\b", r"\1…[REDACTED]", t)
+    t = re.sub(r"\b(npm_[a-zA-Z0-9]{4})[a-zA-Z0-9]{12,}\b", r"\1…[REDACTED]", t)
+    t = re.sub(r"\b(pypi-[a-zA-Z0-9]{4})[a-zA-Z0-9_-]{12,}\b", r"\1…[REDACTED]", t)
+    # Google API keys
+    t = re.sub(r"\b(AIza[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{12,}\b", r"\1…[REDACTED]", t)
+    # Slack bot/user/app/refresh tokens
+    t = re.sub(r"\b(xox[abposr]-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{12,}\b", r"\1…[REDACTED]", t)
+    t = re.sub(r"\b(xapp-[a-zA-Z0-9-]{4})[a-zA-Z0-9-]{12,}\b", r"\1…[REDACTED]", t)
     # AWS Access Key IDs
     t = re.sub(r"\b(AKIA[0-9A-Z]{4})[0-9A-Z]{12}\b", r"\1…[REDACTED]", t)
+    # PEM private-key blocks and three-segment JWTs
+    t = re.sub(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----", "[PRIVATE KEY REDACTED]", t)
+    t = re.sub(r"\b(eyJ[a-zA-Z0-9_-]{10,})\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b", r"\1…[REDACTED]", t)
     # Bearer tokens
     t = re.sub(r"(Bearer\s+)[a-zA-Z0-9._~+/-]{16,}", r"\1[REDACTED]", t, flags=re.IGNORECASE)
     # Inline key-value tokens (e.g., api_key = "...", token: '...')
@@ -3559,7 +3576,97 @@ def shorten_path(path: str) -> str:
 # Hyprland windows, so they are invisible to scan_standalone_agents() and must
 # be collected here.
 
-ORCA_CLI = os.environ.get("ORCA_CLI_PATH", "orca")
+ORCA_CLI_ENV = "ORCA_CLI_PATH"
+# A PATH entry must never choose the binary this collector runs. Only these
+# install locations are considered when no explicit override is set, and every
+# candidate (override included) must pass the same owner/mode/executable check.
+_ORCA_CLI_KNOWN_PATHS = (
+    "/usr/bin/orca",
+    "/usr/local/bin/orca",
+    "/opt/orca/bin/orca",
+    os.path.join(os.path.expanduser("~"), ".local", "bin", "orca"),
+)
+
+
+def _orca_cli_chain_trusted(path: str) -> bool:
+    """Every directory above `path` is ours-or-root owned and not writable.
+
+    A trusted file behind a writable or foreign-owned directory can be replaced
+    between the check and exec, so the file check alone is not enough. The
+    sticky-bit exception matches the other trust walks in this file: /tmp can
+    be a safe parent because another user cannot rename our entry there.
+    """
+    current = os.path.dirname(path)
+    while True:
+        try:
+            info = os.stat(current)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        if info.st_uid not in (0, os.geteuid()):
+            return False
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            return False
+        parent = os.path.dirname(current)
+        if current == "/" or parent == current:
+            return True
+        current = parent
+
+
+def _orca_cli_trusted_executable(path: str) -> Optional[str]:
+    """Resolve `path` and return it only when it is a trusted executable."""
+    if not path or not os.path.isabs(path):
+        return None
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
+    if not os.path.isabs(real):
+        return None
+    try:
+        info = os.stat(real)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    if info.st_uid not in (0, os.geteuid()):
+        return None
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        return None
+    if not os.access(real, os.X_OK):
+        return None
+    if not _orca_cli_chain_trusted(real):
+        return None
+    return real
+
+
+def resolve_orca_cli(override: Optional[str] = None) -> Tuple[str, str]:
+    """Return ``(absolute_path, "")`` or ``("", refusal_reason)``.
+
+    PATH is never searched: a same-named binary earlier in PATH would otherwise
+    become the process this plugin runs. An explicit ``ORCA_CLI_PATH`` (or the
+    `override` argument) is still honoured, but only after the same check.
+    """
+    explicit = os.environ.get(ORCA_CLI_ENV) if override is None else override
+    if explicit:
+        trusted = _orca_cli_trusted_executable(explicit)
+        if trusted:
+            return trusted, ""
+        if not os.path.isabs(str(explicit)):
+            return "", f"{explicit!r} is not an absolute path"
+        return "", f"{explicit!r} is not a trusted executable"
+    for candidate in _ORCA_CLI_KNOWN_PATHS:
+        trusted = _orca_cli_trusted_executable(candidate)
+        if trusted:
+            return trusted, ""
+    return "", "no trusted orca executable in " + ", ".join(_ORCA_CLI_KNOWN_PATHS)
+
+
+# Resolved once per collector process (each panel poll is a fresh process).
+# query_orca_terminals() validates again before every spawn, so a file swapped
+# between resolution and the probe is refused instead of exec'd.
+ORCA_CLI, _ORCA_CLI_RESOLVE_REASON = resolve_orca_cli()
 _ORCA_CACHE: Dict[str, Any] = {
     "ts": 0.0,
     "failed_ts": 0.0,
@@ -4431,6 +4538,21 @@ def _drain_orca_stdout(proc: "subprocess.Popen[bytes]", deadline: float) -> Tupl
         selector.close()
 
 
+def _orca_cli_for_spawn() -> Tuple[str, str]:
+    """Re-validate the configured CLI and return ``(path, "")`` or a refusal.
+
+    `ORCA_CLI` is an injection point for the suite (and may be empty when no
+    trusted binary was found at import); every value is validated again here so
+    a file swapped after resolution is refused instead of exec'd.
+    """
+    if ORCA_CLI:
+        trusted = _orca_cli_trusted_executable(ORCA_CLI)
+        if trusted:
+            return trusted, ""
+        return "", f"{ORCA_CLI!r} is not a trusted executable"
+    return resolve_orca_cli()
+
+
 def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
     """Return the live terminals known to the Orca runtime, cached briefly.
 
@@ -4517,6 +4639,14 @@ def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
         # on it — the wall-clock arm is the always-available release.
         return _ORCA_CACHE["terminals"]
 
+    cli, cli_refusal = _orca_cli_for_spawn()
+    if not cli:
+        print(f"agent_ctl: orca CLI refused ({cli_refusal}); skipping Orca terminal scan",
+              file=sys.stderr)
+        _ORCA_CACHE["failed_ts"] = time.monotonic()
+        _ORCA_CACHE["failed_tick"] = _ORCA_CACHE["tick"]
+        return _ORCA_CACHE["terminals"]
+
     # Clamp to the tick, then hold back what the teardown needs. A probe
     # admitted below the floor could reach the panel's watchdog while still
     # inside its finally block, which is the exact kill this guards against.
@@ -4537,7 +4667,7 @@ def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
         deadline = time.monotonic() + budget
         parent_pid = os.getpid()
         proc = subprocess.Popen(
-            [ORCA_CLI, "terminal", "list", "--json"],
+            [cli, "terminal", "list", "--json"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -5778,6 +5908,14 @@ def read_orca_sessions(
         # lastTurn.prompt truncated the JSON; the bound is now applied to the
         # whole record BEFORE extraction, and a non-text prompt is never
         # serialised (objects/arrays would otherwise materialise first).
+        #
+        # Scan-cost assumption: the WHERE clause materialises a decoded blob per
+        # examined row (length(CAST(... AS BLOB)) plus the JSON predicates) and
+        # the ORDER BY over json_extract has no index, so LIMIT is a slice of
+        # the result, not a bound on the scan. That is acceptable only because
+        # agent_session_records is assumed small (a per-user Orca state DB); on
+        # a huge table the cost would scale with the table, not with
+        # ORCA_MAX_CANDIDATES.
         try:
             candidate_rows = cur.execute(
                 "SELECT session_id, "

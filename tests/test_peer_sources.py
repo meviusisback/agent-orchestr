@@ -450,6 +450,37 @@ class PeerScrubbing(unittest.TestCase):
         self.assertEqual(ac.scrub_peer_text("hello world", ["a"]), "hello world")
 
 
+class RedactionShapes(unittest.TestCase):
+    """The added prefix shapes are redacted without eating their neighbours."""
+
+    def test_new_key_shapes_are_redacted_and_context_survives(self):
+        # Built by concatenation so this source file never contains a
+        # contiguous credential-shaped string.
+        shapes = {
+            "google-api": "AIza" + "Sy" + "a" * 33,
+            "slack-bot": "xoxb-" + "1234" + "-" + "a" * 16,
+            "slack-app": "xapp-" + "1234" + "-" + "a" * 16,
+            "stripe-secret": "sk_" + "live_" + "abcd" + "efgh5678ijkl",
+            "stripe-restricted": "rk_" + "test_" + "abcd" + "efgh5678ijkl",
+            "github-oauth": "gho_" + "abcd" + "efgh5678ijkl",
+            "gitlab-pat": "glpat-" + "abcd" + "efgh5678ijkl",
+            "huggingface": "hf_" + "abcd" + "efgh5678ijkl",
+            "npm": "npm_" + "abcd" + "efgh5678ijkl",
+            "pypi": "pypi-" + "abcd" + "efgh5678ijkl",
+            "jwt": "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12,
+            "pem": ("-----BEGIN RSA PRIVATE KEY-----\n"
+                    + "MIIEprivatebody" + "\n" + "-----END RSA PRIVATE KEY-----"),
+        }
+        for label, secret in shapes.items():
+            with self.subTest(label):
+                out = ac.redact_secrets(f"before {secret} after")
+                if secret in out:
+                    # Never include the value itself in a failure message.
+                    self.fail(f"{label} shape survived redaction")
+                self.assertIn("before", out)
+                self.assertIn("after", out)
+
+
 class _StubPeer:
     """An injectable peer_http_get replacement: no sockets, deterministic."""
 
