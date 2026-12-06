@@ -4730,10 +4730,15 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
                     continue
                 if term_pid is None and not card_pids:
                     continue
-                # Trade: a known pid that does not match, or a pid known on one
-                # side and unknown on the other, cannot prove this is the same
-                # session. Keep the terminal card; a visible duplicate is safer
-                # than a silently missing agent.
+                # Residual, deliberate: on this Orca build
+                # `orca terminal list --json` carries no pid at all (`handle`,
+                # `ptyId`, `incarnationId`, `worktreeId`, `worktreePath`, ...),
+                # so _orca_terminal_pid() returns None for every roster row.
+                # `providerHandleChain[].handle` is a provider session
+                # descriptor, not a terminal handle, so it cannot serve as the
+                # join key either. Keeping the terminal card is therefore the
+                # intended outcome: a visible duplicate is safer than a
+                # silently hidden agent.
             if db_readable and cwd and os.path.normpath(cwd) in db_workspace_paths:
                 continue
             repo_name = os.path.basename(cwd.rstrip("/")) if cwd else ""
