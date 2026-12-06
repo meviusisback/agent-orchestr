@@ -7164,6 +7164,85 @@ def agent_pids_in_window(win_pid: int) -> List[int]:
     return pids
 
 
+def agent_sessions_in_window(window_address: str, terminal_pid: Any,
+                             terminal_starttime: Any) -> Optional[Tuple[List[int], bool]]:
+    """Top-level agent sessions mapped to this exact terminal window, or None.
+
+    A terminal GUI process can own several tabs or splits, so an address alone
+    does not mean the window has one session. Stop may close the window only
+    when this proves the session set: anything else (another session, a stale
+    terminal identity, an unprovable mapping) means the window is left open.
+
+    Returns `(sessions, proven)`. `None` means the proof FAILED: the terminal
+    identity could not be re-read, the /proc scan could not run, or an agent
+    under the terminal could not be mapped to a window. That is deliberately
+    distinct from `([], True)`, which means "there really are no agent
+    sessions here": an empty list must never be how this says "unknown".
+
+    The mapping is the same one the card scanner uses: the agent's own
+    ancestor chain is matched to a Hyprland client, and only a client whose
+    address equals the recorded one counts. Nested agent processes (a
+    subagent spawned by a listed session) fold into their parent and are not
+    separate sessions.
+    """
+    if not isinstance(window_address, str) or not window_address:
+        return None
+    if not isinstance(terminal_pid, int) or terminal_pid <= 1:
+        return None
+    if not isinstance(terminal_starttime, int) or terminal_starttime <= 0:
+        return None
+    if _proc_starttime(terminal_pid) != terminal_starttime:
+        return None
+    try:
+        entries = glob.glob("/proc/[0-9]*")
+    except Exception:
+        return None
+    if not entries:
+        # /proc is never empty on a live host: an empty scan is a failed scan,
+        # not proof that no agent session exists.
+        return None
+    sessions: List[int] = []
+    for entry in entries:
+        try:
+            pid = int(os.path.basename(entry))
+        except (TypeError, ValueError):
+            continue
+        if pid == terminal_pid or not is_valid_agent_process(pid):
+            continue
+        try:
+            ancestors = get_process_ancestors(pid)
+        except Exception:
+            return None
+        ancestor_pids = [a["pid"] for a in ancestors]
+        if terminal_pid not in ancestor_pids:
+            continue
+        # An agent launched by another agent is that session's helper, not a
+        # second pane/session in the window.
+        if any(a["pid"] not in (pid, terminal_pid) and is_valid_agent_process(a["pid"])
+               for a in ancestors):
+            continue
+        info = get_process_info(pid) or {}
+        tokens = (info.get("cmd") or "").split()
+        agent_type = os.path.basename(tokens[0]) if tokens else ""
+        try:
+            client = match_hypr_client_for_terminal(
+                ancestor_pids, info.get("cwd", ""), agent_type)
+        except Exception:
+            return None
+        if not client or not client.get("address"):
+            # An agent under this terminal that cannot be placed in a window
+            # could be in the one being closed. That is unproven, not empty.
+            return None
+        if client.get("address") == window_address:
+            sessions.append(pid)
+    return sorted(sessions), True
+
+
+def _stop_status(refusal: Dict[str, Any]) -> str:
+    """The card-facing outcome for a refused signal: gone vs skipped."""
+    return "gone" if refusal.get("code") == "session-gone" else "skipped"
+
+
 def signal_agent_pids(pids: List[int]) -> Tuple[List[int], Optional[str]]:
     """SIGTERM each pid, reporting the first refusal."""
     killed = []
@@ -7308,46 +7387,104 @@ def kill_target(target_id: str) -> Dict[str, Any]:
         identity = parse_terminal_session_id(target_id)
         if not identity:
             return {"ok": False, "code": "invalid-identity",
-                    "error": "Stop refused: malformed session identity"}
+                    "error": "Stop refused: malformed session identity",
+                    "signalled": False, "status": "skipped",
+                    "signal_skipped": "malformed session identity",
+                    "window_closed": False,
+                    "window_close_skipped": "signalling was skipped; not closing the window"}
         pids, refusal = resolve_session_identity(identity)
         if refusal:
-            return {"ok": False, "target_id": target_id, **refusal}
+            return {"ok": False, "target_id": target_id, **refusal,
+                    "signalled": False, "status": _stop_status(refusal),
+                    "signal_skipped": refusal.get("error"),
+                    "window_closed": False,
+                    "window_close_skipped": "signalling was skipped; not closing the window",
+                    "killed_pids": [], "skipped_pids": [identity.get("pid")],
+                    "root_pid": identity.get("pid")}
         root_pid = pids[0]
         # Signal the verified tree. The protection is the pidfd re-read in
         # signal_agent_identities(): each fd pins the process and its start
-        # time (and captured parent) is re-checked before the send. The
-        # Hyprland close below is merely ordered after the signal for
-        # readability; it is NOT the reuse guard, so do not simplify the
-        # re-read away on the assumption that this ordering protects it.
+        # time (and captured parent) is re-checked before the send.
         tree = process_tree_identities(root_pid, identity.get("starttime"))
         killed, skipped, refusal = signal_agent_identities(tree)
         if refusal:
+            # A refusal is not a partial success: nothing may be closed, or
+            # the Hyprland close becomes the kill the signal gate just refused.
             return {"ok": False, "target_id": target_id, **refusal,
+                    "signalled": False, "status": _stop_status(refusal),
+                    "signal_skipped": refusal.get("error"),
+                    "window_closed": False,
+                    "window_close_skipped": "signalling was skipped; not closing the window",
                     "killed_pids": killed, "skipped_pids": skipped,
                     "root_pid": root_pid}
-        # Close only after the signal, and only when the live client still
-        # proves it is the recorded terminal (pid + start time). An address
-        # alone is never enough: Hyprland reuses addresses.
+        if root_pid not in killed:
+            # The root was verified but its pidfd send failed (for example it
+            # exited in between). Children may have been signalled; the agent
+            # itself was not, so report a skip and leave the window alone.
+            skipped_reason = (f"Stop skipped: PID {root_pid} was verified but the signal "
+                              "did not reach it")
+            return {"ok": False, "target_id": target_id,
+                    "code": "signal-skipped", "error": skipped_reason,
+                    "signalled": False, "status": "skipped",
+                    "signal_skipped": skipped_reason,
+                    "window_closed": False,
+                    "window_close_skipped": "signalling was skipped; not closing the window",
+                    "killed_pids": killed, "skipped_pids": skipped,
+                    "root_pid": root_pid}
+        # Close only after the signal, and only when the window proves it holds
+        # no other session and the live client still proves it is the recorded
+        # terminal (pid + start time). An address alone is never enough:
+        # Hyprland reuses addresses and terminals share a GUI process. The
+        # selected root is excluded from the count because a successful SIGTERM
+        # may already have removed it; any OTHER live agent session keeps the
+        # window open.
         window_closed = False
         window_close_skipped = None
         addr = identity.get("window_address") or ""
-        if addr and re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", addr):
-            target_win = next((c for c in get_hypr_clients() if c.get("address") == addr), None)
-            if target_win:
-                win_pid = target_win.get("pid")
-                if isinstance(win_pid, int) and win_pid == root_pid:
-                    window_close_skipped = ("window process is the session root; "
-                                            "not closing it by address")
-                elif _terminal_identity_matches(target_win, identity.get("terminal_pid"),
-                                                identity.get("terminal_starttime")):
-                    close_hypr_window(addr, env)
-                    window_closed = True
+        addr_usable = bool(addr and re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", addr))
+        window_proof = (agent_sessions_in_window(
+            addr,
+            identity.get("terminal_pid"),
+            identity.get("terminal_starttime"),
+        ) if addr_usable else None)
+        if not addr_usable:
+            window_close_skipped = "no usable window address was recorded"
+        elif window_proof is None:
+            # The helper returns None, not [], when it cannot prove the set.
+            # An empty list is a real answer ("no other sessions"); None is
+            # not, and must never fall through into the close.
+            window_close_skipped = ("could not prove how many agent sessions the window "
+                                    "holds")
+        else:
+            window_sessions, proven = window_proof
+            other_sessions = [p for p in window_sessions if p != root_pid]
+            if not proven:
+                window_close_skipped = ("could not prove how many agent sessions the window "
+                                        "holds")
+            elif other_sessions:
+                window_close_skipped = (f"{len(other_sessions) + 1} agent sessions share this "
+                                        "terminal window; not closing it")
+            else:
+                target_win = next((c for c in get_hypr_clients() if c.get("address") == addr),
+                                  None)
+                if target_win:
+                    win_pid = target_win.get("pid")
+                    if isinstance(win_pid, int) and win_pid == root_pid:
+                        window_close_skipped = ("window process is the session root; "
+                                                "not closing it by address")
+                    elif _terminal_identity_matches(target_win, identity.get("terminal_pid"),
+                                                    identity.get("terminal_starttime")):
+                        close_hypr_window(addr, env)
+                        window_closed = True
+                    else:
+                        window_close_skipped = ("recorded terminal identity does not match the "
+                                                "window at this address")
                 else:
-                    window_close_skipped = ("recorded terminal identity does not match the "
-                                            "window at this address")
+                    window_close_skipped = "the recorded window is no longer present"
         result = {"ok": True, "pane_id": target_id, "root_pid": root_pid,
                   "killed_pids": killed, "killed_pid": root_pid,
-                  "skipped_pids": skipped, "window_closed": window_closed}
+                  "skipped_pids": skipped, "signalled": True, "status": "signalled",
+                  "window_closed": window_closed}
         if window_close_skipped:
             result["window_close_skipped"] = window_close_skipped
         return result
@@ -7366,20 +7503,30 @@ def kill_target(target_id: str) -> Dict[str, Any]:
         pids = agent_pids_in_window(target_win.get("pid"))
         if not pids:
             return {"ok": False, "code": "session-gone",
-                    "error": "No recognized agent process in that terminal window"}
+                    "error": "No recognized agent process in that terminal window",
+                    "signalled": False, "status": "gone", "window_closed": False,
+                    "window_close_skipped": "signalling was skipped; not closing the window"}
         if len(pids) > 1:
             return {"ok": False, "code": "ambiguous-target",
                     "error": (f"Stop refused: {len(pids)} agent processes share this terminal "
                               "window; the card has no process identity to disambiguate them"),
-                    "candidate_pids": pids}
+                    "candidate_pids": pids, "signalled": False, "status": "skipped",
+                    "window_closed": False,
+                    "window_close_skipped": "signalling was skipped; not closing the window"}
         # Legacy address-only path: no pidfd identity is available here, so
-        # this close-before-signal ordering is incidental, not a reuse guard.
-        # The per-session path above is the one that pins identity.
-        close_hypr_window(addr, env)
+        # signal FIRST and close only when this one agent accepted it. Closing
+        # before the signal turned a failed os.kill into a window kill.
         killed, err = signal_agent_pids(pids)
-        if err:
-            return {"ok": False, "error": err, "killed_pids": killed}
-        return {"ok": True, "pane_id": target_id, "killed_pids": killed}
+        if err or pids[0] not in killed:
+            return {"ok": False, "error": err or f"PID {pids[0]} did not accept the signal",
+                    "killed_pids": killed, "signalled": False,
+                    "status": "skipped" if err else "gone",
+                    "signal_skipped": err or "the agent process was already gone",
+                    "window_closed": False,
+                    "window_close_skipped": "signalling was skipped; not closing the window"}
+        close_hypr_window(addr, env)
+        return {"ok": True, "pane_id": target_id, "killed_pids": killed,
+                "signalled": True, "status": "signalled", "window_closed": True}
 
     # 2. Standalone terminal addressed by agent PID (legacy single-pid form;
     # `terminal:pid:<pid>:<starttime>[:<addr>]` is the identity-bearing form).
@@ -7393,19 +7540,32 @@ def kill_target(target_id: str) -> Dict[str, Any]:
                             "window_address": pid_parts[2] if len(pid_parts) > 2 else ""}
                 resolved, refusal = resolve_session_identity(identity)
                 if refusal:
-                    return {"ok": False, "target_id": target_id, **refusal}
+                    return {"ok": False, "target_id": target_id, **refusal,
+                            "signalled": False, "status": _stop_status(refusal),
+                            "signal_skipped": refusal.get("error"),
+                            "window_closed": False,
+                            "window_close_skipped": ("signalling was skipped; "
+                                                     "not closing the window")}
                 pid = resolved[0]
             if not is_valid_agent_process(pid):
-                return {"ok": False, "error": f"PID {pid} is not a recognized agent process"}
-            ancestors = get_process_ancestors(pid)
-            ancestor_pids = [pid] + [a["pid"] for a in ancestors]
-            matched_win = match_hypr_client_for_terminal(ancestor_pids, "", "")
-            if matched_win and matched_win.get("address"):
-                close_hypr_window(matched_win["address"], env)
+                return {"ok": False, "error": f"PID {pid} is not a recognized agent process",
+                        "signalled": False, "status": "skipped",
+                        "window_closed": False,
+                        "window_close_skipped": "signalling was skipped; not closing the window"}
             killed, err = signal_agent_pids([pid])
             if err:
-                return {"ok": False, "error": err}
-            return {"ok": True, "killed_pid": pid, "killed_pids": killed}
+                return {"ok": False, "error": err, "killed_pids": killed,
+                        "signalled": False, "status": "skipped",
+                        "window_closed": False,
+                        "window_close_skipped": "signalling was skipped; not closing the window"}
+            # This legacy form carries no terminal identity, so a window
+            # close cannot be proven to hit only this session. Signal the
+            # agent, leave the window open: the card uses the session form,
+            # which records (and re-verifies) the terminal.
+            return {"ok": True, "killed_pid": pid, "killed_pids": killed,
+                    "signalled": True, "status": "signalled",
+                    "window_closed": False,
+                    "window_close_skipped": "no recorded terminal identity; leaving the window open"}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 

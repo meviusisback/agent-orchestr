@@ -226,7 +226,12 @@ class ProcessTargets(KillTargetCase):
             res = ac.kill_target(f"terminal:pid:{AGENT_PID}")
         self.assertTrue(res["ok"], res)
         self.assertEqual(self.signalled, [AGENT_PID])
-        self.assertEqual(self.closed, [WINDOW_ADDR])
+        # The legacy pid-only form records no terminal identity, so it may
+        # signal but must not close a window it cannot prove.
+        self.assertEqual(res["status"], "signalled")
+        self.assertFalse(res["window_closed"])
+        self.assertIn("terminal identity", res["window_close_skipped"])
+        self.assertEqual(self.closed, [])
 
     def test_missing_target_is_refused(self):
         res = ac.kill_target("")
