@@ -3934,7 +3934,7 @@ def _preview_confirms_agent(preview_lower: str, agent_type: str, model_token: st
     if any(m and m.lower() in preview_lower for m in _ORCA_PREVIEW_CHROME_MARKERS.get(agent_type, ())):
         return True
     # The CLI's own name spelled out in the visible output.
-    own_name = next((n for n, a in _ORCA_AGENT_ALIASES.items() if a == agent_type and n != "pi"), "")
+    own_name = next((n for n, a in _ORCA_AGENT_ALIASES.items() if a == agent_type), "")
     if own_name and _contains_word(preview_lower, own_name):
         return True
     # Generic full-screen TUI frame: box-drawing structure a shell never draws.
