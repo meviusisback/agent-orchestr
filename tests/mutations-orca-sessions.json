@@ -119,13 +119,6 @@
     "test": "tests.test_orca_sessions.TestOrcaControlRefusals.test_orca_focus_and_kill_refuse_without_touching_a_socket"
   },
   {
-    "name": "folder workspace id prefix dedupes against the roster",
-    "file": "agent_ctl.py",
-    "find": "            if (db_readable\n                    and term_workspace_prefix\n                    and term_workspace_prefix in db_workspace_prefixes):\n                continue\n",
-    "replace": "            if False:\n                continue\n",
-    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_folder_workspace_prefix_dedupes_against_the_roster"
-  },
-  {
     "name": "an approval row does not claim the question affordance",
     "file": "agent_ctl.py",
     "find": "                    has_question = pending_question\n",
@@ -138,5 +131,40 @@
     "find": "        _ORCA_DB_SKIPPED = skipped_records\n",
     "replace": "        _ORCA_DB_SKIPPED = 0\n",
     "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_malformed_record_is_counted_as_degraded_not_silently_dropped"
+  },
+  {
+    "name": "folder dedupe normally requires a matching pid",
+    "file": "agent_ctl.py",
+    "find": "                    if term_pid in card_pids:\n                        continue\n",
+    "replace": "                    if True:\n                        continue\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_two_agents_in_the_same_folder_keep_their_own_cards"
+  },
+  {
+    "name": "prefix fallback only when neither side has a pid",
+    "file": "agent_ctl.py",
+    "find": "                elif not card_pids:\n                    continue\n",
+    "replace": "                elif False:\n                    continue\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_folder_workspace_prefix_dedupes_when_neither_side_has_a_pid"
+  },
+  {
+    "name": "folder card carries its workspace pid",
+    "file": "agent_ctl.py",
+    "find": "                    \"_workspace_pid\": owner_pid,\n",
+    "replace": "                    \"_workspace_pid\": None,\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_two_agents_in_the_same_folder_keep_their_own_cards"
+  },
+  {
+    "name": "lastRunPlacement pid backs a missing lease owner pid",
+    "file": "agent_ctl.py",
+    "find": "                if owner_pid is None:\n                    placement = (record.get(\"lastRunPlacement\")\n",
+    "replace": "                if False:\n                    placement = (record.get(\"lastRunPlacement\")\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_folder_uses_last_run_placement_pid_when_owner_is_absent"
+  },
+  {
+    "name": "panel footer surfaces orca_skipped_records",
+    "file": "Panel.qml",
+    "find": "    if (orcaSkipped > 0) {\n",
+    "replace": "    if (False) {\n",
+    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_footer_reads_orca_skipped_records"
   }
 ]

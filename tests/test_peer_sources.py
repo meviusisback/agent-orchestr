@@ -1291,7 +1291,7 @@ class PeerFooterDiagnostics(unittest.TestCase):
         return bad
 
     @staticmethod
-    def footer_hint(rows, agents, kill_error=""):
+    def footer_hint(rows, agents, kill_error="", orca_skipped=0):
         """Mirror of Panel.qml footerHint().
 
         Kept faithful to the QML: if this drifts, the test asserts a string the
@@ -1300,6 +1300,10 @@ class PeerFooterDiagnostics(unittest.TestCase):
         """
         if kill_error:
             return "Terminate failed: " + kill_error
+        if int(orca_skipped or 0) > 0:
+            return ("1 Orca session unreadable · check the state DB"
+                    if int(orca_skipped) == 1
+                    else f"{int(orca_skipped)} Orca sessions unreadable · check the state DB")
         problems = PeerFooterDiagnostics.peer_problems(rows)
         if problems > 0:
             return ("1 peer unreachable · check its key or host" if problems == 1
@@ -1361,6 +1365,19 @@ class PeerFooterDiagnostics(unittest.TestCase):
         rows = [{"name": "spark", "reachable": False, "error": "no API key (HERMES_PEER_SPARK_KEY unset)"}]
         self.assertEqual(self.peer_problems(rows), 1)
         self.assertIn("unreachable", self.footer_hint(rows, [{"can_focus": False}]))
+
+    def test_orca_degraded_snapshot_is_visible_in_the_footer(self):
+        # A non-zero count means the Orca reader could not represent records,
+        # so sessions may be missing. It must reach the same footer the user
+        # reads, not just the `status --json` payload.
+        self.assertEqual(self.footer_hint([], [], orca_skipped=1),
+                         "1 Orca session unreadable · check the state DB")
+        self.assertEqual(self.footer_hint([], [], orca_skipped=3),
+                         "3 Orca sessions unreadable · check the state DB")
+
+    def test_clean_orca_snapshot_adds_no_footer_warning(self):
+        self.assertEqual(self.footer_hint([], [], orca_skipped=0),
+                         "Click card to focus · ✕ to terminate")
 
     def test_kill_error_keeps_precedence(self):
         rows = [{"name": "spark", "reachable": False, "error": "boom"}]

@@ -125,6 +125,8 @@ def _record(
     prompt=None,
     model=None,
     claim: str = "live",
+    owner_pid=4242,
+    placement_pid=None,
 ):
     record = {
         "schemaVersion": 2,
@@ -140,7 +142,8 @@ def _record(
         "lease": {
             "sessionId": session_id,
             "claimStatus": claim,
-            "ownerProcess": {"hostId": "local", "pid": 4242},
+            "ownerProcess": ({"hostId": "local", "pid": owner_pid}
+                             if isinstance(owner_pid, int) and owner_pid > 0 else None),
         },
         "lastTurn": {
             "state": last_state,
@@ -152,6 +155,8 @@ def _record(
         record["lastTurn"]["prompt"] = prompt
     if model is not None:
         record["options"] = {"model": model}
+    if isinstance(placement_pid, int) and placement_pid > 0:
+        record["lastRunPlacement"] = {"kind": "direct", "agent": {"pid": placement_pid}}
     return json.dumps(record)
 
 
@@ -653,42 +658,115 @@ class TestOrcaMergeAndAncestorGuard(OrcaReaderCase):
         self.assertFalse(rows[1]["can_focus"])
         self.assertFalse(rows[1]["can_control"])
 
-    def test_folder_workspace_prefix_dedupes_against_the_roster(self):
+    def test_folder_workspace_prefix_dedupes_when_neither_side_has_a_pid(self):
         """A `folder:<uuid>` record has no path half; the id PREFIX must join.
 
         This is the exact live shape that used to double: 10 of 58 records are
         folder workspaces, so path-only dedupe matched none of them and the
-        roster emitted a second card for the same session.
+        roster emitted a second card for the same session. With no pid on
+        either side, the prefix is the only available signal.
         """
         folder_id = "folder:1743ecbf-48b5-47a6-aee8-e875238d95d0"
         conn = _create_orca_db(self.db_path)
         conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
                      ("s-folder", _record(
                          "s-folder", workspace=folder_id, workspace_kind="folder",
+                         owner_pid=None,
                          updated_ms=int(self.now * 1000) - 5000)))
         _chat_state(conn, "s-folder", workspace_id=folder_id)
         conn.commit()
         conn.close()
 
+        term = self._folder_term("h3", folder_id)
+        rows = self._scan_folder([term])
+        self.assertEqual([r["pane_id"] for r in rows], ["orca:session:s-folder"])
+        self.assertFalse(any(r["pane_id"].startswith("orca:term:") for r in rows), rows)
+
+    def test_folder_same_session_with_matching_pid_is_one_card(self):
+        folder_id = "folder:1743ecbf-48b5-47a6-aee8-e875238d95d0"
+        conn = _create_orca_db(self.db_path)
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-folder", _record(
+                         "s-folder", workspace=folder_id, workspace_kind="folder",
+                         owner_pid=4242,
+                         updated_ms=int(self.now * 1000) - 5000)))
+        _chat_state(conn, "s-folder", workspace_id=folder_id)
+        conn.commit()
+        conn.close()
+
+        term = self._folder_term("h3", folder_id, pid=4242)
+        rows = self._scan_folder([term])
+        self.assertEqual([r["pane_id"] for r in rows], ["orca:session:s-folder"])
+
+    def test_two_agents_in_the_same_folder_keep_their_own_cards(self):
+        """Prefix alone is too coarse: a second folder agent must not vanish.
+
+        DB has one session (pid 100); the roster has that session's terminal
+        (pid 100) and a genuinely different agent's terminal (pid 200) in the
+        same folder. Prefix-only dedupe suppressed BOTH terminals; the pid
+        match suppresses only the first, so the second keeps its card.
+        """
+        folder_id = "folder:1743ecbf-48b5-47a6-aee8-e875238d95d0"
+        conn = _create_orca_db(self.db_path)
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-folder-a", _record(
+                         "s-folder-a", workspace=folder_id, workspace_kind="folder",
+                         owner_pid=100,
+                         updated_ms=int(self.now * 1000) - 5000)))
+        _chat_state(conn, "s-folder-a", workspace_id=folder_id)
+        conn.commit()
+        conn.close()
+
+        term_a = self._folder_term("h-a", folder_id, pid=100, cwd="/repo/folder-a")
+        term_b = self._folder_term("h-b", folder_id, pid=200, cwd="/repo/folder-b")
+        rows = self._scan_folder([term_a, term_b])
+        self.assertEqual([r["pane_id"] for r in rows],
+                         ["orca:session:s-folder-a", "orca:term:h-b"])
+        self.assertFalse(any(r["pane_id"] == "orca:term:h-a" for r in rows), rows)
+
+    def test_folder_uses_last_run_placement_pid_when_owner_is_absent(self):
+        """`lastRunPlacement.agent.pid` is the fallback 1:1 key for a released lease."""
+        folder_id = "folder:1743ecbf-48b5-47a6-aee8-e875238d95d0"
+        conn = _create_orca_db(self.db_path)
+        conn.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                     ("s-placement", _record(
+                         "s-placement", workspace=folder_id, workspace_kind="folder",
+                         owner_pid=None, placement_pid=555,
+                         updated_ms=int(self.now * 1000) - 5000)))
+        _chat_state(conn, "s-placement", workspace_id=folder_id)
+        conn.commit()
+        conn.close()
+
+        term_a = self._folder_term("h-pa", folder_id, pid=555, cwd="/repo/pa")
+        term_b = self._folder_term("h-pb", folder_id, pid=666, cwd="/repo/pb")
+        rows = self._scan_folder([term_a, term_b])
+        self.assertEqual([r["pane_id"] for r in rows],
+                         ["orca:session:s-placement", "orca:term:h-pb"])
+        self.assertFalse(any(r["pane_id"] == "orca:term:h-pa" for r in rows), rows)
+
+    @staticmethod
+    def _folder_term(handle, folder_id, pid=None, cwd="/home/alberto/repo/folder"):
         term = {
-            "handle": "h3", "connected": True, "title": "OMP",
+            "handle": handle, "connected": True, "title": "OMP",
             # The CLI emits the same workspace id with a path half.
-            "worktreeId": folder_id + "::/home/alberto/repo/folder-session",
-            "worktreePath": "/home/alberto/repo/folder-session",
-            "branch": "main", "lastOutputAt": 1,
+            "worktreeId": folder_id + "::" + cwd,
+            "worktreePath": cwd, "branch": "main", "lastOutputAt": 1,
         }
+        if pid is not None:
+            term["pid"] = pid
+        return term
+
+    def _scan_folder(self, terms):
         real_reader = ac.read_orca_sessions
 
         def read_fixture():
             return real_reader(db_path=self.db_path, now=self.now, trust_root=self.base)
 
         with mock.patch.object(ac, "read_orca_sessions", side_effect=read_fixture), \
-             mock.patch.object(ac, "query_orca_terminals", return_value=[term]), \
+             mock.patch.object(ac, "query_orca_terminals", return_value=terms), \
              mock.patch.object(ac, "find_latest_session_for_cwd", return_value=None), \
              mock.patch.object(ac, "get_omp_default_model", return_value=""):
-            rows = ac.scan_orca_agents(set())
-        self.assertEqual([r["pane_id"] for r in rows], ["orca:session:s-folder"])
-        self.assertFalse(any(r["pane_id"].startswith("orca:term:") for r in rows), rows)
+            return ac.scan_orca_agents(set())
 
     def _orca_process_fixture(self):
         orca_main = {"pid": 100, "ppid": 1, "cmd": "/opt/stably-orca/orca-ide",
@@ -812,6 +890,23 @@ class TestOrcaProcessClassification(unittest.TestCase):
         self.assertFalse(ac.is_orca_process("/usr/bin/ghostty -e orca"))
         self.assertFalse(ac.is_orca_process("/usr/bin/git log --grep orca"))
         self.assertFalse(ac.is_orca_process("/home/alberto/.local/bin/pi --mode rpc"))
+
+    def test_terminal_pid_shapes(self):
+        self.assertEqual(ac._orca_terminal_pid({"pid": 5}), 5)
+        self.assertEqual(ac._orca_terminal_pid({"foreground": {"pid": 6}}), 6)
+        self.assertEqual(ac._orca_terminal_pid({"process": {"pid": 7}}), 7)
+        self.assertIsNone(ac._orca_terminal_pid({}))
+        self.assertIsNone(ac._orca_terminal_pid({"pid": "5"}))
+
+
+class TestOrcaPanelWiring(unittest.TestCase):
+    def test_panel_footer_reads_orca_skipped_records(self):
+        with open(os.path.join(ROOT, "Panel.qml"), encoding="utf-8") as f:
+            qml = f.read()
+        self.assertIn("orca_skipped_records", qml)
+        self.assertIn("orcaSkipped > 0", qml)
+        self.assertIn("Orca session unreadable", qml)
+        self.assertIn("Orca sessions unreadable", qml)
 
 
 if __name__ == "__main__":

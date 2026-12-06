@@ -123,6 +123,15 @@ Panel {
   function footerHint() {
     if (root.killError) return "Terminate failed: " + root.killError
     if (root.killNotice) return root.killNotice
+    // The Orca reader is bounded and counts records it could not represent
+    // (malformed JSON / unusable identity). A non-zero count means sessions may
+    // be missing, so say so in the same footer vocabulary as a failed peer.
+    var orcaSkipped = Number(root.rawData && root.rawData.orca_skipped_records) || 0
+    if (orcaSkipped > 0) {
+      return orcaSkipped === 1
+        ? "1 Orca session unreadable · check the state DB"
+        : orcaSkipped + " Orca sessions unreadable · check the state DB"
+    }
     var problems = root.peerProblems()
     if (problems > 0) {
       // Short enough to fit at the user's base-size 14: the longer wording

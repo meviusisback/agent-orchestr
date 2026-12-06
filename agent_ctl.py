@@ -4640,6 +4640,26 @@ def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
     return _ORCA_CACHE["terminals"]
 
 
+def _orca_terminal_pid(term: Dict[str, Any]) -> Optional[int]:
+    """Best-effort process id for one Orca terminal roster row, or None.
+
+    The roster shape is version-dependent, so accept the flat and nested
+    spellings. None means "no pid on the roster side", which lets the merge
+    fall back to the workspace prefix only when the DB card has no pid either.
+    """
+    for key in ("pid", "processId", "agentPid", "foregroundPid"):
+        value = term.get(key)
+        if isinstance(value, int) and value > 0:
+            return value
+    for container_key in ("foreground", "process", "agent"):
+        container = term.get(container_key)
+        if isinstance(container, dict):
+            value = container.get("pid")
+            if isinstance(value, int) and value > 0:
+                return value
+    return None
+
+
 def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
     """Discover AI agents running in Orca-managed terminals and native sessions.
 
@@ -4660,14 +4680,17 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
 
     orca_agents: List[Dict[str, Any]] = []
     db_workspace_paths: Set[str] = set()
-    db_workspace_prefixes: Set[str] = set()
+    db_by_prefix: Dict[str, List[Optional[int]]] = {}
     for card in db_cards:
         ws_path = str(card.pop("_workspace_path", "") or "")
         if ws_path:
             db_workspace_paths.add(ws_path)
         ws_prefix = str(card.pop("_workspace_prefix", "") or "")
+        ws_pid = card.pop("_workspace_pid", None)
+        if not isinstance(ws_pid, int) or ws_pid <= 0:
+            ws_pid = None
         if ws_prefix:
-            db_workspace_prefixes.add(ws_prefix)
+            db_by_prefix.setdefault(ws_prefix, []).append(ws_pid)
         orca_agents.append(card)
 
     for term in query_orca_terminals():
@@ -4685,16 +4708,29 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
 
             cwd = str(term.get("worktreePath") or "")
             # The DB card is authoritative when both sources describe the same
-            # workspace. There is no handle<->session id, so the workspace-id
-            # prefix (`<repo-id>` or `folder:<uuid>`) is the join key: it is
-            # populated for BOTH workspace kinds, unlike the path half. The
-            # path check remains as a second signal for older rosters.
+            # workspace. There is no handle<->session id, so:
+            #   * a worktree is narrowed by its path (second signal);
+            #   * a folder has no path, so its 1:1 key is the process id. The
+            #     prefix is used only when NEITHER side has a pid; otherwise a
+            #     different agent in the same folder would lose its card.
             term_workspace_id = str(term.get("worktreeId") or term.get("workspaceId") or "")
             term_workspace_prefix = term_workspace_id.split("::", 1)[0].strip()
             if (db_readable
                     and term_workspace_prefix
-                    and term_workspace_prefix in db_workspace_prefixes):
-                continue
+                    and term_workspace_prefix in db_by_prefix):
+                card_pids = [pid for pid in db_by_prefix[term_workspace_prefix]
+                             if pid is not None]
+                term_pid = _orca_terminal_pid(term)
+                if term_pid is not None:
+                    if term_pid in card_pids:
+                        continue
+                    if not card_pids:
+                        continue
+                elif not card_pids:
+                    continue
+                # A pid exists on one side and does not match, or only the DB
+                # side has one: this is a different (or unprovable) agent, so
+                # keep its terminal card instead of suppressing a real agent.
             if db_readable and cwd and os.path.normpath(cwd) in db_workspace_paths:
                 continue
             repo_name = os.path.basename(cwd.rstrip("/")) if cwd else ""
@@ -5667,7 +5703,8 @@ def read_orca_sessions(
             "      AS last_prompt, "
             "  json_extract(record_json, '$.options.model') AS model, "
             "  json_extract(record_json, '$.lease.claimStatus') AS claim_status, "
-            "  json_extract(record_json, '$.lease.ownerProcess.pid') AS owner_pid "
+            "  json_extract(record_json, '$.lease.ownerProcess.pid') AS owner_pid, "
+            "  json_extract(record_json, '$.lastRunPlacement.agent.pid') AS placement_pid "
             "FROM agent_session_records "
             "WHERE json_valid(record_json) "
             "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
@@ -5717,6 +5754,9 @@ def read_orca_sessions(
                 "lease": {
                     "claimStatus": row["claim_status"],
                     "ownerProcess": {"pid": row["owner_pid"]},
+                },
+                "lastRunPlacement": {
+                    "agent": {"pid": row["placement_pid"]},
                 },
             }
             candidates.append({"session_id": session_id, "record": record})
@@ -5868,6 +5908,14 @@ def read_orca_sessions(
                 owner_pid = owner.get("pid")
                 if not isinstance(owner_pid, int) or owner_pid <= 0:
                     owner_pid = None
+                if owner_pid is None:
+                    placement = (record.get("lastRunPlacement")
+                                 if isinstance(record.get("lastRunPlacement"), dict) else {})
+                    placement_agent = (placement.get("agent")
+                                       if isinstance(placement.get("agent"), dict) else {})
+                    placement_pid = placement_agent.get("pid")
+                    if isinstance(placement_pid, int) and placement_pid > 0:
+                        owner_pid = placement_pid
 
                 cards.append({
                     "pane_id": f"orca:session:{session_id}",
@@ -5897,6 +5945,10 @@ def read_orca_sessions(
                     # folder record has no path half, so path-only dedupe used
                     # to miss it and let the terminal roster emit a second card.
                     "_workspace_prefix": workspace_id.split("::", 1)[0],
+                    # 1:1 key for folder workspaces: a same-folder agent is only
+                    # suppressed when the roster terminal's process id matches
+                    # this. Prefix alone would collapse two agents in one folder.
+                    "_workspace_pid": owner_pid,
                 })
                 if len(cards) >= ORCA_MAX_CARDS:
                     break
