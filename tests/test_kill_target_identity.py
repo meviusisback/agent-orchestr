@@ -213,6 +213,15 @@ class StaleWindowAddress(IdentityCase):
         self.assertFalse(res["ok"])
         self.assertEqual(focused, [])
 
+    def test_legacy_identity_without_terminal_data_does_not_close_by_address(self):
+        # An old 3-field id has no terminal identity, so the address alone is
+        # never enough to close (or focus) a window.
+        legacy = ac.encode_terminal_session_id(201, 111, "0xaaa")
+        res = ac.kill_target(legacy)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.closed, [])
+        self.assertFalse(res["window_closed"])
+
 
 class ChildrenOfVerifiedPid(IdentityCase):
     def test_children_are_stopped_and_nothing_outside_the_tree(self):
