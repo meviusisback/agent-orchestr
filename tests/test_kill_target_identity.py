@@ -159,7 +159,11 @@ class TwoSessionsShareOneGui(IdentityCase):
         self.assertEqual(set(self.signalled), {201, 301, 401})
         self.assertNotIn(202, self.signalled)
         self.assertNotIn(900, self.signalled)
-        self.assertEqual(self.closed, ["0xaaa"])
+        # The window still holds 202's live processes, so it is not exclusive
+        # and must stay open; only the selected session is signalled.
+        self.assertFalse(res["window_closed"])
+        self.assertEqual(self.closed, [])
+        self.assertIn("window is not exclusive", res["window_close_skipped"])
 
     def test_stop_never_walks_the_shared_gui_process(self):
         # If the identity path ever falls back to the terminal GUI, this fails.
@@ -216,7 +220,9 @@ class StaleWindowAddress(IdentityCase):
     def test_address_reused_by_a_different_window_is_not_closed(self):
         # 0xaaa now belongs to another terminal (pid 600), not the recorded
         # terminal pid 500. Stop may kill the session but must not close it.
+        del self.procs.entries[202]
         self.procs.entries[600] = ("S", 1, 10, "other-term")
+        self.clients = [self.clients[0]]
         self.clients[0]["pid"] = 600
         res = ac.kill_target(self.target(201, 111, "0xaaa"))
         self.assertTrue(res["ok"], res)
@@ -307,6 +313,10 @@ class RootIdentity(IdentityCase):
 
     def test_window_close_happens_after_the_signals(self):
         events = []
+        # Make the terminal own exactly this one window and make the window
+        # exclusively 201's, so the positive gate can close it.
+        del self.procs.entries[202]
+        self.clients = [self.clients[0]]
 
         def send(fd, sig, info, flags):
             self.assertEqual(sig, signal.SIGTERM)

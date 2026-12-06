@@ -7164,29 +7164,20 @@ def agent_pids_in_window(win_pid: int) -> List[int]:
     return pids
 
 
-def agent_sessions_in_window(window_address: str, terminal_pid: Any,
-                             terminal_starttime: Any) -> Optional[Tuple[List[int], bool]]:
-    """Top-level agent sessions mapped to this exact terminal window, or None.
+def _window_process_inventory(terminal_pid: Any,
+                             terminal_starttime: Any) -> Optional[List[Dict[str, Any]]]:
+    """Every live non-zombie descendant of the terminal process, or None.
 
-    A terminal GUI process can own several tabs or splits, so an address alone
-    does not mean the window has one session. Stop may close the window only
-    when this proves the session set: anything else (another session, a stale
-    terminal identity, an unprovable mapping) means the window is left open.
+    This is the window's *whole* inventory, not a search for known agents: an
+    unrelated shell, editor or background job counts exactly as much as
+    another agent. `None` means the inventory could not be read (a failed or
+    empty /proc scan, or a terminal whose identity no longer matches); an
+    empty list is a real, proven-empty inventory and must stay distinct from
+    "unknown".
 
-    Returns `(sessions, proven)`. `None` means the proof FAILED: the terminal
-    identity could not be re-read, the /proc scan could not run, or an agent
-    under the terminal could not be mapped to a window. That is deliberately
-    distinct from `([], True)`, which means "there really are no agent
-    sessions here": an empty list must never be how this says "unknown".
-
-    The mapping is the same one the card scanner uses: the agent's own
-    ancestor chain is matched to a Hyprland client, and only a client whose
-    address equals the recorded one counts. Nested agent processes (a
-    subagent spawned by a listed session) fold into their parent and are not
-    separate sessions.
+    The terminal GUI is the root of the inventory and is not part of the
+    session tree, so it is filtered out.
     """
-    if not isinstance(window_address, str) or not window_address:
-        return None
     if not isinstance(terminal_pid, int) or terminal_pid <= 1:
         return None
     if not isinstance(terminal_starttime, int) or terminal_starttime <= 0:
@@ -7199,43 +7190,130 @@ def agent_sessions_in_window(window_address: str, terminal_pid: Any,
         return None
     if not entries:
         # /proc is never empty on a live host: an empty scan is a failed scan,
-        # not proof that no agent session exists.
+        # never proof that the window holds nothing.
         return None
-    sessions: List[int] = []
-    for entry in entries:
-        try:
-            pid = int(os.path.basename(entry))
-        except (TypeError, ValueError):
-            continue
-        if pid == terminal_pid or not is_valid_agent_process(pid):
-            continue
-        try:
-            ancestors = get_process_ancestors(pid)
-        except Exception:
-            return None
-        ancestor_pids = [a["pid"] for a in ancestors]
-        if terminal_pid not in ancestor_pids:
-            continue
-        # An agent launched by another agent is that session's helper, not a
-        # second pane/session in the window.
-        if any(a["pid"] not in (pid, terminal_pid) and is_valid_agent_process(a["pid"])
-               for a in ancestors):
-            continue
-        info = get_process_info(pid) or {}
-        tokens = (info.get("cmd") or "").split()
-        agent_type = os.path.basename(tokens[0]) if tokens else ""
-        try:
-            client = match_hypr_client_for_terminal(
-                ancestor_pids, info.get("cwd", ""), agent_type)
-        except Exception:
-            return None
-        if not client or not client.get("address"):
-            # An agent under this terminal that cannot be placed in a window
-            # could be in the one being closed. That is unproven, not empty.
-            return None
-        if client.get("address") == window_address:
-            sessions.append(pid)
-    return sorted(sessions), True
+    try:
+        identities = process_tree_identities(terminal_pid, terminal_starttime)
+    except Exception:
+        return None
+    return [i for i in identities if i.get("pid") != terminal_pid]
+
+
+def _foreign_process_reason(items: List[Dict[str, Any]]) -> str:
+    """Name the first process outside the session tree; count the rest."""
+    first = items[0]
+    pid = first.get("pid")
+    info = (get_process_info(pid) if isinstance(pid, int) else None) or {}
+    tokens = (info.get("cmd") or "").split()
+    name = os.path.basename(tokens[0]) if tokens else "unknown process"
+    kind = ("another agent session" if isinstance(pid, int) and is_valid_agent_process(pid)
+            else "an unrelated process")
+    more = f" and {len(items) - 1} more" if len(items) > 1 else ""
+    return f"{kind} is present (PID {pid}, {name}){more}"
+
+
+def prove_window_owns_session(terminal_pid: Any, terminal_starttime: Any,
+                              root_pid: Any, root_starttime: Any,
+                              tree: List[Dict[str, Any]]) -> Tuple[bool, Optional[str]]:
+    """Positive proof that the terminal window belongs exclusively to `root_pid`.
+
+    This runs BEFORE the signal, while the session tree is still whole. The
+    close gate is a positive one, never "no other recognized agent was
+    found":
+
+    * the recorded terminal process is still the same process (pid + start);
+    * the session root is still the recorded process;
+    * the session root is the terminal's **direct** payload, which is the
+      provenance the plugin can establish from outside the terminal: the
+      window was created to run this session, not an unknown shell or a
+      reused window;
+    * every live descendant of the terminal process is in the session's
+      verified tree, with the same start time. A shell, editor, job, or
+      another agent anywhere in the window is a foreign process and blocks
+      the close;
+    * the inventory could be read at all. A failed /proc scan is unproven,
+      not empty.
+
+    The Hyprland window identity is checked again after the signal in
+    `verify_window_exclusive_for_close()`; doing it here would put a mutable
+    window lookup before the pidfd signal.
+    """
+    if not isinstance(terminal_pid, int) or terminal_pid <= 1:
+        return False, "window provenance is unknown: no terminal identity was recorded"
+    if not isinstance(terminal_starttime, int) or terminal_starttime <= 0:
+        return False, "window provenance is unknown: no terminal identity was recorded"
+    if _proc_starttime(terminal_pid) != terminal_starttime:
+        return False, "window provenance is unknown: the recorded terminal identity is stale"
+    if not isinstance(root_pid, int) or root_pid <= 1 \
+            or _proc_starttime(root_pid) != root_starttime:
+        return False, "window provenance is unknown: the recorded session identity is stale"
+    fields = _proc_stat_fields(root_pid)
+    if not fields or fields[0] in (b"Z", b"X", b"x"):
+        return False, "window provenance is unknown: the session is no longer running"
+    try:
+        parent = int(fields[1])
+    except (TypeError, ValueError):
+        parent = None
+    if parent != terminal_pid:
+        return False, ("window provenance is unknown: the session is not the window's "
+                       "direct payload")
+    inventory = _window_process_inventory(terminal_pid, terminal_starttime)
+    if inventory is None:
+        return False, ("window provenance is unknown: the window's process inventory "
+                       "could not be read")
+    allowed = {i.get("pid"): i.get("starttime") for i in tree if isinstance(i, dict)}
+    foreign = [i for i in inventory if allowed.get(i.get("pid")) != i.get("starttime")]
+    if foreign:
+        return False, "window is not exclusive: " + _foreign_process_reason(foreign)
+    return True, None
+
+
+def verify_window_exclusive_for_close(window_address: Any, terminal_pid: Any,
+                                      terminal_starttime: Any,
+                                      tree: List[Dict[str, Any]]) -> Tuple[bool, Optional[str]]:
+    """Re-prove exclusive ownership on the live window right before closing it.
+
+    `tree` is the verified session tree captured before the signal, so the
+    session root dying (and taking children with it) is expected: the check is
+    that nothing NEW appeared. The Hyprland client must still be the recorded
+    terminal (pid + start time), and that process must own exactly one window:
+    when a terminal process serves several windows, this address's inventory
+    cannot be attributed to it, so the window stays open.
+    """
+    if not isinstance(window_address, str) or not window_address \
+            or not re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", window_address):
+        return False, "no usable window address was recorded"
+    if not isinstance(terminal_pid, int) or terminal_pid <= 1:
+        return False, "window provenance is unknown: no terminal identity was recorded"
+    if not isinstance(terminal_starttime, int) or terminal_starttime <= 0:
+        return False, "window provenance is unknown: no terminal identity was recorded"
+    if _proc_starttime(terminal_pid) != terminal_starttime:
+        return False, "window provenance is unknown: the recorded terminal identity is stale"
+    try:
+        clients = get_hypr_clients()
+    except Exception:
+        clients = []
+    target_win = next((c for c in clients if c.get("address") == window_address), None)
+    if not target_win:
+        return False, "the recorded window is no longer present"
+    if not _terminal_identity_matches(target_win, terminal_pid, terminal_starttime):
+        return False, ("window provenance is unknown: the recorded terminal identity does "
+                       "not match the window at this address")
+    owned = [c for c in clients if c.get("pid") == terminal_pid]
+    if len(owned) != 1:
+        return False, ("window provenance is unknown: the terminal process owns "
+                       f"{len(owned)} windows, so this window's inventory cannot be "
+                       "attributed to the session")
+    inventory = _window_process_inventory(terminal_pid, terminal_starttime)
+    if inventory is None:
+        return False, ("window provenance is unknown: the window's process inventory "
+                       "could not be read")
+    allowed = {i.get("pid"): i.get("starttime") for i in tree if isinstance(i, dict)}
+    foreign = [i for i in inventory if allowed.get(i.get("pid")) != i.get("starttime")]
+    if foreign:
+        return False, ("window is not exclusive: another process appeared in it — "
+                       + _foreign_process_reason(foreign))
+    return True, None
 
 
 def _stop_status(refusal: Dict[str, Any]) -> str:
@@ -7406,6 +7484,13 @@ def kill_target(target_id: str) -> Dict[str, Any]:
         # signal_agent_identities(): each fd pins the process and its start
         # time (and captured parent) is re-checked before the send.
         tree = process_tree_identities(root_pid, identity.get("starttime"))
+        # Prove exclusive ownership while the tree is still whole. The signal
+        # below legitimately removes parts of it, so this positive inventory
+        # check cannot be done afterwards; the post-signal check only looks
+        # for processes that are not in this captured tree.
+        owns_window, window_ownership = prove_window_owns_session(
+            identity.get("terminal_pid"), identity.get("terminal_starttime"),
+            root_pid, identity.get("starttime"), tree)
         killed, skipped, refusal = signal_agent_identities(tree)
         if refusal:
             # A refusal is not a partial success: nothing may be closed, or
@@ -7431,56 +7516,27 @@ def kill_target(target_id: str) -> Dict[str, Any]:
                     "window_close_skipped": "signalling was skipped; not closing the window",
                     "killed_pids": killed, "skipped_pids": skipped,
                     "root_pid": root_pid}
-        # Close only after the signal, and only when the window proves it holds
-        # no other session and the live client still proves it is the recorded
-        # terminal (pid + start time). An address alone is never enough:
-        # Hyprland reuses addresses and terminals share a GUI process. The
-        # selected root is excluded from the count because a successful SIGTERM
-        # may already have removed it; any OTHER live agent session keeps the
-        # window open.
+        # Close only after the signal, and only on POSITIVE exclusivity: the
+        # window must be the recorded terminal's one window, the session must
+        # have been its direct payload, and its whole process inventory must
+        # have been exactly this session's tree (proved above). After the
+        # signal only NEW processes can make the window non-exclusive; the
+        # session's own processes are allowed to disappear.
         window_closed = False
         window_close_skipped = None
         addr = identity.get("window_address") or ""
-        addr_usable = bool(addr and re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", addr))
-        window_proof = (agent_sessions_in_window(
-            addr,
-            identity.get("terminal_pid"),
-            identity.get("terminal_starttime"),
-        ) if addr_usable else None)
-        if not addr_usable:
-            window_close_skipped = "no usable window address was recorded"
-        elif window_proof is None:
-            # The helper returns None, not [], when it cannot prove the set.
-            # An empty list is a real answer ("no other sessions"); None is
-            # not, and must never fall through into the close.
-            window_close_skipped = ("could not prove how many agent sessions the window "
-                                    "holds")
+        if not owns_window:
+            window_close_skipped = window_ownership
         else:
-            window_sessions, proven = window_proof
-            other_sessions = [p for p in window_sessions if p != root_pid]
-            if not proven:
-                window_close_skipped = ("could not prove how many agent sessions the window "
-                                        "holds")
-            elif other_sessions:
-                window_close_skipped = (f"{len(other_sessions) + 1} agent sessions share this "
-                                        "terminal window; not closing it")
+            exclusive, close_reason = verify_window_exclusive_for_close(
+                addr, identity.get("terminal_pid"),
+                identity.get("terminal_starttime"), tree)
+            if not exclusive:
+                window_close_skipped = close_reason
+            elif not close_hypr_window(addr, env):
+                window_close_skipped = "the window close request was not delivered"
             else:
-                target_win = next((c for c in get_hypr_clients() if c.get("address") == addr),
-                                  None)
-                if target_win:
-                    win_pid = target_win.get("pid")
-                    if isinstance(win_pid, int) and win_pid == root_pid:
-                        window_close_skipped = ("window process is the session root; "
-                                                "not closing it by address")
-                    elif _terminal_identity_matches(target_win, identity.get("terminal_pid"),
-                                                    identity.get("terminal_starttime")):
-                        close_hypr_window(addr, env)
-                        window_closed = True
-                    else:
-                        window_close_skipped = ("recorded terminal identity does not match the "
-                                                "window at this address")
-                else:
-                    window_close_skipped = "the recorded window is no longer present"
+                window_closed = True
         result = {"ok": True, "pane_id": target_id, "root_pid": root_pid,
                   "killed_pids": killed, "killed_pid": root_pid,
                   "skipped_pids": skipped, "signalled": True, "status": "signalled",
@@ -7515,7 +7571,10 @@ def kill_target(target_id: str) -> Dict[str, Any]:
                     "window_close_skipped": "signalling was skipped; not closing the window"}
         # Legacy address-only path: no pidfd identity is available here, so
         # signal FIRST and close only when this one agent accepted it. Closing
-        # before the signal turned a failed os.kill into a window kill.
+        # before the signal turned a failed os.kill into a window kill. This
+        # form records no terminal or session identity at all, so it can never
+        # prove the window was created for this session: it signals and leaves
+        # the window open. Only the identity-bearing per-card path can close.
         killed, err = signal_agent_pids(pids)
         if err or pids[0] not in killed:
             return {"ok": False, "error": err or f"PID {pids[0]} did not accept the signal",
@@ -7524,9 +7583,10 @@ def kill_target(target_id: str) -> Dict[str, Any]:
                     "signal_skipped": err or "the agent process was already gone",
                     "window_closed": False,
                     "window_close_skipped": "signalling was skipped; not closing the window"}
-        close_hypr_window(addr, env)
         return {"ok": True, "pane_id": target_id, "killed_pids": killed,
-                "signalled": True, "status": "signalled", "window_closed": True}
+                "signalled": True, "status": "signalled", "window_closed": False,
+                "window_close_skipped": ("no recorded terminal identity; the plugin cannot "
+                                         "prove it created this window")}
 
     # 2. Standalone terminal addressed by agent PID (legacy single-pid form;
     # `terminal:pid:<pid>:<starttime>[:<addr>]` is the identity-bearing form).

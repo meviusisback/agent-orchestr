@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Round-two Stop regression: blast radius and honest reporting (1.1.12).
+"""Round-three Stop regression: positive exclusivity before a window close (1.1.13).
 
-Verifier HANCORE-linux on #17181: the per-agent Stop signalled correctly but
-still closed the whole terminal window, including when signalling had been
-skipped. A shared terminal (two agents in tabs/splits of one window) lost
-unrelated work; a pidfd/send refusal was turned into a window kill.
+Verifier HANCORE-linux on #17193 (class 7): round two proved only that no
+*other recognized agent* was in the terminal window, which says nothing about
+an unrelated shell, editor or job in another tab or split. The amended gate
+requires POSITIVE exclusivity: the plugin may close a window only when it can
+show that the window belongs exclusively to the selected session, and must
+report why it left the window open otherwise.
 
 These tests are hermetic: /proc is a fake table, Hyprland is a fake client
 list, pidfds are fake and os.kill records instead of delivering.
@@ -69,18 +71,21 @@ class FakeProcTable:
     def glob(self, pattern):
         if pattern != "/proc/[0-9]*":
             return []
+        # An unreadable /proc is a failed scan, not an empty one.
+        if getattr(self, "unreadable", False):
+            return []
         return [f"/proc/{pid}" for pid in sorted(self.entries)]
 
 
 class StopCase(unittest.TestCase):
     def setUp(self):
-        # Two agent sessions in ONE terminal window (same GUI pid, same
-        # address): 201 and 202 are separate tabs/splits. 201 has a child.
+        # One exclusive-capable window: the terminal directly runs the session
+        # (201), which has one verified child (301). The terminal process is
+        # the window's pid (500), so the inventory can be attributed.
         self.procs = FakeProcTable({
             TERM_PID: ("S", 1, 10, "ghostty"),
             201: ("S", TERM_PID, 111, "claude"),
             301: ("S", 201, 112, "bash helper"),
-            202: ("S", TERM_PID, 222, "claude"),
             900: ("S", 1, 333, "claude"),
         })
         self.clients = [
@@ -135,60 +140,129 @@ class StopCase(unittest.TestCase):
         return ac.encode_terminal_session_id(pid, starttime, addr,
                                              terminal_pid, terminal_starttime)
 
+    def add_process(self, pid, ppid, starttime, cmd):
+        self.procs.entries[pid] = ("S", ppid, starttime, cmd)
 
-class SharedWindow(StopCase):
-    def test_two_agents_in_one_window_signal_one_and_leave_the_window_open(self):
+
+class ExclusiveOwnership(StopCase):
+    def test_plugin_owned_window_holding_only_the_session_is_closed(self):
+        # Positive case: the terminal's one window, the session is its direct
+        # payload, and its whole inventory is the session's verified tree.
         res = ac.kill_target(self.target())
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["signalled"])
         self.assertEqual(res["status"], "signalled")
+        self.assertTrue(res["window_closed"], res)
+        self.assertNotIn("window_close_skipped", res)
+        self.assertEqual(self.closed, [WINDOW])
         self.assertIn(201, self.signalled)
         self.assertIn(301, self.signalled)
-        self.assertNotIn(202, self.signalled)
-        self.assertNotIn(900, self.signalled)
-        self.assertFalse(res["window_closed"])
-        self.assertEqual(self.closed, [])
-        self.assertIn("2 agent sessions", res["window_close_skipped"])
 
-    def test_unprovable_proc_scan_does_not_fall_through_to_close(self):
-        # 202 is a real sibling. If the /proc scan needed to prove the window
-        # fails, that is "unknown", not "no siblings": closing here would kill
-        # 202's work just as surely as reading the empty list as safe.
-        with mock.patch.object(ac, "get_process_ancestors",
-                               side_effect=OSError("proc scan failed")):
-            res = ac.kill_target(self.target())
-        # The window assertions come first so this also fails on the old code
-        # for the blast radius itself (it closed the window) rather than only
-        # for a missing result field.
-        self.assertFalse(res["window_closed"], res)
-        self.assertEqual(self.closed, [])
-        self.assertEqual(res.get("window_close_skipped"),
-                         "could not prove how many agent sessions the window holds")
+
+class UnrelatedWorkInTheWindow(StopCase):
+    def test_unrelated_shell_in_another_tab_keeps_the_window_open(self):
+        # The old gate scanned for *agents* only, so this shell was invisible
+        # and the whole window (including it) was closed.
+        self.add_process(777, TERM_PID, 444, "bash")
+        res = ac.kill_target(self.target())
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["signalled"])
-        self.assertNotIn(202, self.signalled)
+        self.assertFalse(res["window_closed"], res)
+        self.assertEqual(self.closed, [])
+        self.assertIn("window is not exclusive", res["window_close_skipped"])
+        self.assertIn("PID 777", res["window_close_skipped"])
+        self.assertIn("bash", res["window_close_skipped"])
+        # The unrelated shell was not signalled and is still in the table.
+        self.assertNotIn(777, self.signalled)
+        self.assertIn(777, self.procs.entries)
 
-    def test_helper_never_uses_an_empty_list_for_unknown(self):
-        self.procs.entries.pop(202)
-        self.assertEqual(ac.agent_sessions_in_window(WINDOW, TERM_PID, 10),
-                         ([201], True))
-        with mock.patch.object(ac.glob, "glob", return_value=[]):
-            self.assertIsNone(ac.agent_sessions_in_window(WINDOW, TERM_PID, 10))
+    def test_editor_in_another_split_keeps_the_window_open(self):
+        self.add_process(778, TERM_PID, 445, "vim notes.txt")
+        res = ac.kill_target(self.target())
+        self.assertFalse(res["window_closed"], res)
+        self.assertEqual(self.closed, [])
+        self.assertIn("window is not exclusive", res["window_close_skipped"])
+        self.assertIn("PID 778", res["window_close_skipped"])
+        self.assertIn("vim", res["window_close_skipped"])
+        self.assertNotIn(778, self.signalled)
 
-    def test_separate_windows_of_one_gui_can_still_close_the_selected_one(self):
-        self.procs.cwds[202] = "/tmp/repo-b"
+    def test_a_job_that_appears_after_the_proof_still_blocks_the_close(self):
+        # Prove before the signal, re-check before the close: a process that
+        # appears in between must not be swept away by the window close.
+        def add_editor(pid):
+            if pid == 201:
+                self.add_process(779, TERM_PID, 446, "nano notes.txt")
+
+        self.send_hook = add_editor
+        res = ac.kill_target(self.target())
+        self.assertFalse(res["window_closed"], res)
+        self.assertEqual(self.closed, [])
+        self.assertIn("window is not exclusive", res["window_close_skipped"])
+        self.assertIn("PID 779", res["window_close_skipped"])
+        self.assertNotIn(779, self.signalled)
+
+
+class UnknownProvenance(StopCase):
+    def test_window_not_owned_by_the_session_is_not_closed(self):
+        # 201 is under an unrelated shell inside the terminal, so the plugin
+        # cannot show this window was created to run the session.
+        self.add_process(800, TERM_PID, 447, "bash")
+        self.procs.entries[201] = ("S", 800, 111, "claude")
+        res = ac.kill_target(self.target())
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["signalled"])
+        self.assertFalse(res["window_closed"], res)
+        self.assertEqual(self.closed, [])
+        self.assertIn("window provenance is unknown", res["window_close_skipped"])
+        self.assertIn("direct payload", res["window_close_skipped"])
+        self.assertNotIn(800, self.signalled)
+        self.assertIn(800, self.procs.entries)
+
+    def test_terminal_that_owns_several_windows_cannot_prove_ownership(self):
+        # Same GUI process serves two windows: /proc cannot attribute the
+        # inventory to this address, so the address alone is not enough.
         self.clients = [
             {"address": WINDOW, "pid": TERM_PID, "class": "com.mitchellh.ghostty",
              "title": "repo-a"},
             {"address": OTHER_WINDOW, "pid": TERM_PID, "class": "com.mitchellh.ghostty",
              "title": "repo-b"},
         ]
-        self.procs.cwds[201] = "/tmp/repo-a"
         res = ac.kill_target(self.target())
-        self.assertTrue(res["ok"], res)
         self.assertTrue(res["signalled"])
-        self.assertTrue(res["window_closed"])
-        self.assertEqual(self.closed, [WINDOW])
+        self.assertFalse(res["window_closed"], res)
+        self.assertEqual(self.closed, [])
+        self.assertIn("window provenance is unknown", res["window_close_skipped"])
+        self.assertIn("2 windows", res["window_close_skipped"])
+
+    def test_unreadable_inventory_is_unknown_not_empty(self):
+        # The identity resolver can still read /proc, but the window inventory
+        # cannot: that is "unknown", never "empty".
+        with mock.patch.object(ac, "_window_process_inventory", return_value=None):
+            res = ac.kill_target(self.target())
+        self.assertTrue(res["signalled"])
+        self.assertFalse(res["window_closed"], res)
+        self.assertEqual(self.closed, [])
+        self.assertIn("window provenance is unknown", res["window_close_skipped"])
+        self.assertIn("inventory", res["window_close_skipped"])
+
+    def test_inventory_helper_returns_none_for_a_failed_scan(self):
+        self.assertEqual([i["pid"] for i in
+                          ac._window_process_inventory(TERM_PID, 10)], [201, 301])
+        self.procs.unreadable = True
+        self.assertIsNone(ac._window_process_inventory(TERM_PID, 10))
+        self.assertIsNone(ac._window_process_inventory(TERM_PID, 999))
+
+
+class AnotherRecognisedAgent(StopCase):
+    def test_another_agent_in_the_window_keeps_it_open(self):
+        self.add_process(202, TERM_PID, 222, "claude")
+        res = ac.kill_target(self.target())
+        self.assertTrue(res["signalled"])
+        self.assertFalse(res["window_closed"], res)
+        self.assertEqual(self.closed, [])
+        self.assertIn("window is not exclusive", res["window_close_skipped"])
+        self.assertIn("another agent session", res["window_close_skipped"])
+        self.assertIn("PID 202", res["window_close_skipped"])
         self.assertNotIn(202, self.signalled)
 
 
@@ -225,8 +299,8 @@ class SignallingSkipped(StopCase):
         self.assertEqual(self.signalled, [])
 
     def test_root_send_failure_is_not_a_window_kill(self):
-        # The root is verified, so the old code took refusal=None and closed
-        # the window even though nothing was signalled.
+        # The root is verified, so a refusal=None would otherwise close the
+        # window even though nothing was signalled.
         def fail_root(pid):
             if pid == 201:
                 raise ProcessLookupError(pid)
@@ -241,19 +315,27 @@ class SignallingSkipped(StopCase):
         self.assertEqual(self.closed, [])
         self.assertNotIn(201, self.signalled)
 
+    def test_skipped_signal_never_closes_even_with_proven_ownership(self):
+        # Exclusivity was provable, but the signal was skipped: the close must
+        # not become a kill by other means.
+        with mock.patch.object(ac, "_PIDFD_SEND", None):
+            res = ac.kill_target(self.target())
+        self.assertFalse(res["signalled"])
+        self.assertFalse(res["window_closed"])
+        self.assertEqual(self.closed, [])
 
-class SingleSession(StopCase):
-    def test_single_agent_terminal_is_signalled_and_closed(self):
-        del self.procs.entries[202]
-        res = ac.kill_target(self.target())
+
+class LegacyAddressPath(StopCase):
+    def test_address_only_stop_signals_but_never_closes(self):
+        # No recorded terminal/session identity: provenance is unknown, so a
+        # live snapshot that happens to look exclusive is not enough. The
+        # process is signalled; the window stays open with a reason.
+        res = ac.kill_target(f"terminal:addr:{WINDOW}")
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["signalled"])
-        self.assertEqual(res["status"], "signalled")
-        self.assertTrue(res["window_closed"])
-        self.assertNotIn("window_close_skipped", res)
-        self.assertEqual(self.closed, [WINDOW])
-        self.assertIn(201, self.signalled)
-        self.assertIn(301, self.signalled)
+        self.assertFalse(res["window_closed"], res)
+        self.assertEqual(self.closed, [])
+        self.assertIn("no recorded terminal identity", res["window_close_skipped"])
 
 
 if __name__ == "__main__":

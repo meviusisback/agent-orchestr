@@ -78,12 +78,17 @@ class KillTargetCase(unittest.TestCase):
 class TerminalAddressTargets(KillTargetCase):
     """Standalone cards are keyed by window address, so that form must work."""
 
-    def test_signals_agent_in_window_and_closes_it(self):
+    def test_signals_agent_in_window_but_leaves_it_open(self):
+        # The legacy address-only form records no terminal/session identity,
+        # so it can never prove the window was created for this session. It
+        # signals the agent and leaves the window open with a reason.
         res = ac.kill_target(f"terminal:addr:{WINDOW_ADDR}")
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["killed_pids"], [AGENT_PID])
         self.assertEqual(self.signalled, [AGENT_PID])
-        self.assertEqual(self.closed, [WINDOW_ADDR])
+        self.assertEqual(self.closed, [])
+        self.assertFalse(res["window_closed"])
+        self.assertIn("no recorded terminal identity", res["window_close_skipped"])
 
     def test_never_forwards_a_window_address_to_herdr(self):
         ac.kill_target(f"terminal:addr:{WINDOW_ADDR}")
