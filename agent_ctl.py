@@ -95,6 +95,21 @@ T3_MAX_TEXT_CHARS = 2048
 T3_QUERY_STEP_BUDGET = 1000    # VM instructions between deadline checks
 T3_QUERY_SECONDS = 4.0         # wall clock allowed for the whole read
 
+# --- Orca session state DB (~/.config/orca/agent-session-domain.db) ----------
+# The domain DB is the live store; agent-session-journal.db is a stale legacy
+# copy of the same records and is deliberately never opened (it would double
+# count old sessions). The writer keeps a large WAL, so the reader must NOT use
+# immutable=1: that ignores the WAL and shows yesterday's state.
+ORCA_STATE_DB_NAME = "agent-session-domain.db"
+ORCA_RECENT_ACTIVE_SEC = 1800     # live lease OR updatedAt within this window
+ORCA_RECENT_COMPLETED_SEC = 1800  # settled+success stays completed this long
+ORCA_MAX_CANDIDATES = 64          # records considered per read (ordered)
+ORCA_MAX_CARDS = 32               # cards emitted per read, like T3
+ORCA_MAX_RECORD_BYTES = 4 * 1024 * 1024  # whole record_json bound BEFORE json_extract
+ORCA_MAX_PROMPT_BYTES = 256 * 1024     # one prompt payload cap before JSON parse
+ORCA_QUERY_STEP_BUDGET = 1000     # VM instructions between deadline checks
+ORCA_QUERY_SECONDS = 4.0          # wall clock allowed for the whole read
+
 
 class ConfinedFileError(Exception):
     """A file was refused by the confined reader.
@@ -3553,6 +3568,19 @@ _ORCA_CACHE: Dict[str, Any] = {
     "terminals": [],
 }
 _ORCA_CACHE_TTL = 5.0  # seconds; keeps repeated fetch cycles cheap
+# Set by scan_orca_agents() each tick: when the state DB was read cleanly the
+# DB cards cover Orca's native sessions, so an ACP provider process under the
+# Orca window is dropped. When the DB is unreadable it becomes an inert Orca
+# process card instead of a generic terminal card (mirrors the T3 fallback).
+_ORCA_DB_READABLE = False
+# Records the Orca reader could not represent this tick (invalid JSON,
+# oversized record_json, unusable identity, or a cap overflow). A non-zero
+# count means cards may be missing, even though the read itself worked.
+_ORCA_DB_SKIPPED = 0
+# Non-empty only when the READ itself failed (untrusted/missing tables, budget,
+# query error, deadline). Kept separate from the record count so "nothing was
+# dropped" and "nothing was read" cannot be confused.
+_ORCA_READ_DEGRADED = ""
 
 # Map an Orca terminal to a known agent type from its cleaned title. Titles
 # like "Hermes", "OMP" or "Pi" are set by Orca's own tab-title detection.
@@ -4617,13 +4645,59 @@ def query_orca_terminals(timeout: float = 4.0) -> List[Dict[str, Any]]:
     return _ORCA_CACHE["terminals"]
 
 
+def _orca_terminal_pid(term: Dict[str, Any]) -> Optional[int]:
+    """Best-effort process id for one Orca terminal roster row, or None.
+
+    The roster shape is version-dependent, so accept the flat and nested
+    spellings. None means "no pid on the roster side", which lets the merge
+    fall back to the workspace prefix only when the DB card has no pid either.
+    """
+    for key in ("pid", "processId", "agentPid", "foregroundPid"):
+        value = term.get(key)
+        if isinstance(value, int) and value > 0:
+            return value
+    for container_key in ("foreground", "process", "agent"):
+        container = term.get(container_key)
+        if isinstance(container, dict):
+            value = container.get("pid")
+            if isinstance(value, int) and value > 0:
+                return value
+    return None
+
+
 def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
-    """Discover AI agents running inside Orca-managed terminals.
+    """Discover AI agents running in Orca-managed terminals and native sessions.
+
+    Two sources, merged rather than run blind:
+
+    * ``agent-session-domain.db`` (read-only) is authoritative for state,
+      prompt and identity. It yields exactly one card per ``session_id``.
+    * ``orca terminal list`` is only for terminal-only sessions. It has no
+      reliable handle<->session key, so a terminal whose worktree path is
+      already described by a DB card is skipped: the DB card wins.
 
     Excludes bare shells, disconnected and orphaned terminals; dedupes against
     other sources via claimed_sessions when session enrichment applies.
     """
-    orca_agents = []
+    global _ORCA_DB_READABLE
+    db_readable, db_cards = read_orca_sessions()
+    _ORCA_DB_READABLE = db_readable
+
+    orca_agents: List[Dict[str, Any]] = []
+    db_workspace_paths: Set[str] = set()
+    db_by_prefix: Dict[str, List[Optional[int]]] = {}
+    for card in db_cards:
+        ws_path = str(card.pop("_workspace_path", "") or "")
+        if ws_path:
+            db_workspace_paths.add(ws_path)
+        ws_prefix = str(card.pop("_workspace_prefix", "") or "")
+        ws_pid = card.pop("_workspace_pid", None)
+        if not isinstance(ws_pid, int) or ws_pid <= 0:
+            ws_pid = None
+        if ws_prefix:
+            db_by_prefix.setdefault(ws_prefix, []).append(ws_pid)
+        orca_agents.append(card)
+
     for term in query_orca_terminals():
         try:
             # Skip orphaned (runtime lost the pty) and dead terminals; keep a
@@ -4638,6 +4712,35 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
                 continue
 
             cwd = str(term.get("worktreePath") or "")
+            # The DB card is authoritative when both sources describe the same
+            # workspace. There is no handle<->session id, so:
+            #   * a worktree is narrowed by its path (second signal);
+            #   * a folder has no path, so its 1:1 key is the process id. The
+            #     prefix is used only when NEITHER side has a pid; otherwise a
+            #     different agent in the same folder would lose its card.
+            term_workspace_id = str(term.get("worktreeId") or term.get("workspaceId") or "")
+            term_workspace_prefix = term_workspace_id.split("::", 1)[0].strip()
+            if (db_readable
+                    and term_workspace_prefix
+                    and term_workspace_prefix in db_by_prefix):
+                card_pids = [pid for pid in db_by_prefix[term_workspace_prefix]
+                             if pid is not None]
+                term_pid = _orca_terminal_pid(term)
+                if term_pid is not None and card_pids and term_pid in card_pids:
+                    continue
+                if term_pid is None and not card_pids:
+                    continue
+                # Residual, deliberate: on this Orca build
+                # `orca terminal list --json` carries no pid at all (`handle`,
+                # `ptyId`, `incarnationId`, `worktreeId`, `worktreePath`, ...),
+                # so _orca_terminal_pid() returns None for every roster row.
+                # `providerHandleChain[].handle` is a provider session
+                # descriptor, not a terminal handle, so it cannot serve as the
+                # join key either. Keeping the terminal card is therefore the
+                # intended outcome: a visible duplicate is safer than a
+                # silently hidden agent.
+            if db_readable and cwd and os.path.normpath(cwd) in db_workspace_paths:
+                continue
             repo_name = os.path.basename(cwd.rstrip("/")) if cwd else ""
             clean_cwd = shorten_path(cwd)
 
@@ -4713,6 +4816,11 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
                 "model": clean_model_name(model_name) if model_name else "",
                 "session_path": session_path or "",
                 "has_question": has_question,
+                # No Orca focus/kill target exists in the DB or the CLI roster.
+                # An orca: target refuses in focus_pane()/kill_target(); hide
+                # both controls instead of offering an action that cannot work.
+                "can_focus": False,
+                "can_control": False,
             })
         except Exception:
             continue
@@ -4816,6 +4924,28 @@ def is_t3_server_process(cmd: str, argv: Optional[List[str]] = None) -> bool:
     if any(skip in lowered for skip in ("acp-mcp-bridge", "acp-mcp-call", "crashpad", "process-launcher.mjs", "t3-resource-monitor")):
         return False
     return True
+
+
+def is_orca_process(cmd: str, argv: Optional[List[str]] = None) -> bool:
+    """True when a process belongs to the Orca desktop app (window, daemon, or ACP host).
+
+    Orca spawns native/ACP provider sessions under its own process tree
+    (`orca-ide` -> `orca-provider-exec` -> bwrap -> provider). Those are not
+    terminal-window agents, so the standalone scan must not label them as a
+    generic ``Terminal (Orca)`` card. The executable tokens are matched, not a
+    bare "orca" substring: a terminal running a command that merely mentions
+    Orca is not Orca's own process.
+    """
+    text = cmd or ""
+    if not text and not argv:
+        return False
+    exe_name = os.path.basename(_hermes_executable_token(text, argv)).lower()
+    if exe_name in ("orca-ide", "orca", "orca-provider-exec", "orca-sidecar"):
+        return True
+    lowered = text.lower()
+    if "/stably-orca/" in lowered or "resources/bin/orca-provider-exec" in lowered:
+        return True
+    return False
 
 
 def find_t3_hypr_window(clients: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -5233,6 +5363,728 @@ def t3_sidecars_trusted(real_db: str, root: str) -> bool:
         except OSError:
             pass
     return True
+
+
+class _OrcaRefused(Exception):
+    """Internal: an Orca DB descriptor failed a confinement check."""
+
+
+def _orca_validate_fd(
+    fd: int,
+    root_real: str,
+    own: int,
+    trusted_uids: Sequence[int],
+    want_dir: bool = False,
+) -> str:
+    """Validate an open descriptor and return its real path under the root.
+
+    Every check runs on the descriptor, never on a name that could have been
+    swapped since it was opened. The caller keeps the descriptor open for the
+    read, so this is the file that is actually consulted.
+    """
+    info = os.fstat(fd)
+    if want_dir:
+        if not stat.S_ISDIR(info.st_mode):
+            raise _OrcaRefused("not a directory")
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            raise _OrcaRefused("not a regular file")
+    if info.st_uid != own:
+        raise _OrcaRefused("not owned by this user")
+    if stat.S_IMODE(info.st_mode) & HERMES_CONFINE_MODE:
+        raise _OrcaRefused("group/other writable")
+    descriptor = os.path.realpath(f"/proc/self/fd/{fd}")
+    if not _within(descriptor, root_real):
+        raise _OrcaRefused("outside the trust root")
+    if not _chain_trusted(descriptor, trusted_uids, root_real):
+        raise _OrcaRefused("unsafe directory chain")
+    return descriptor
+
+
+def _orca_open_dir(path: str, root_real: str, own: int, trusted_uids: Sequence[int]) -> Optional[int]:
+    """Open and validate one directory descriptor (no symlink at the final name)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        _orca_validate_fd(fd, root_real, own, trusted_uids, want_dir=True)
+        return fd
+    except (_OrcaRefused, OSError):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
+def _orca_open_dir_at(
+    parent_fd: int, name: str, root_real: str, own: int, trusted_uids: Sequence[int]
+) -> Optional[int]:
+    """Open a child directory through a held parent descriptor, then validate it."""
+    if not name or name in (".", "..") or os.sep in name:
+        return None
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            dir_fd=parent_fd,
+        )
+    except OSError:
+        return None
+    try:
+        _orca_validate_fd(fd, root_real, own, trusted_uids, want_dir=True)
+        return fd
+    except (_OrcaRefused, OSError):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
+def _orca_open_file_at(
+    parent_fd: int,
+    name: str,
+    root_real: str,
+    own: int,
+    trusted_uids: Sequence[int],
+) -> Optional[int]:
+    """Open a DB file through a held directory descriptor and validate that fd.
+
+    O_NONBLOCK is load-bearing: a FIFO planted under the DB name would otherwise
+    block sqlite3.connect() forever. O_NOFOLLOW refuses a symlink at the name.
+    """
+    if not name or name in (".", "..") or os.sep in name:
+        return None
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=parent_fd,
+        )
+    except OSError:
+        return None
+    try:
+        _orca_validate_fd(fd, root_real, own, trusted_uids, want_dir=False)
+        return fd
+    except (_OrcaRefused, OSError):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
+def _orca_hold_db_dir(
+    db_path: Optional[str],
+    trust_root: Optional[str],
+    own: int,
+    trusted_uids: Sequence[int],
+) -> Optional[Tuple[int, str, str]]:
+    """Resolve, open and HOLD every directory level down to the Orca DB.
+
+    Returns ``(dir_fd, db_name, root_real)`` or None. The default path is
+    ``$HOME/.config/orca/agent-session-domain.db``; each level is opened through
+    its parent descriptor so no component is re-resolved after it was proven.
+    An explicit ``db_path`` is a test/debug seam and still has to live under
+    ``trust_root`` (default: the validated home).
+    """
+    home = validated_home(own, trusted_uids)
+    root = trust_root if trust_root is not None else home
+    if not root or not os.path.isabs(root):
+        return None
+    root_real = os.path.realpath(root)
+    if db_path is not None:
+        if not db_path or not os.path.isabs(db_path):
+            return None
+        db_dir = os.path.dirname(os.path.abspath(db_path))
+        db_name = os.path.basename(db_path)
+    else:
+        db_dir = os.path.join(root_real, ".config", "orca")
+        db_name = ORCA_STATE_DB_NAME
+    if not db_name or db_name in (".", ".."):
+        return None
+    rel = os.path.relpath(db_dir, root_real)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return None
+    parts = [] if rel == "." else [p for p in rel.split(os.sep) if p]
+    fd = _orca_open_dir(root_real, root_real, own, trusted_uids)
+    if fd is None:
+        return None
+    for part in parts:
+        child = _orca_open_dir_at(fd, part, root_real, own, trusted_uids)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if child is None:
+            return None
+        fd = child
+    return fd, db_name, root_real
+
+
+def _orca_sidecars_trusted(
+    dir_fd: int, db_name: str, root_real: str, own: int, trusted_uids: Sequence[int]
+) -> bool:
+    """True when every EXISTING -wal/-shm sibling passes the same descriptor checks.
+
+    SQLite resolves those sidecars from the database's real path, so a
+    world-writable or foreign-owned sidecar beside an honest DB could replace
+    the rows this read returns. A missing sidecar is normal; one that exists but
+    cannot be validated (including a symlink, which O_NOFOLLOW refuses) refuses
+    the whole read rather than reading a half-trusted pair.
+    """
+    for suffix in ("-wal", "-shm"):
+        name = db_name + suffix
+        try:
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=dir_fd,
+            )
+        except FileNotFoundError:
+            # Distinguish "absent" from "present but unopenable". A symlink is
+            # present but O_NOFOLLOW made the open fail, and must refuse.
+            try:
+                os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            return False
+        except OSError:
+            return False
+        try:
+            _orca_validate_fd(fd, root_real, own, trusted_uids, want_dir=False)
+        except (_OrcaRefused, OSError):
+            return False
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return True
+
+
+def _orca_prompt_from_payload(payload_json: Any) -> str:
+    """Extract the human prompt text from a journal_items payload, capped/redacted.
+
+    Prompt rows carry ``payload_json.body.blocks[]``; joining the text blocks and
+    passing the result through clean_user_prompt() applies the same ANSI strip,
+    secret redaction and 400-char display cap every other prompt path uses.
+    """
+    payload = _safe_json_dict(payload_json)
+    body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+    blocks = body.get("blocks") if isinstance(body.get("blocks"), list) else []
+    texts: List[str] = []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            continue
+        text = block.get("text")
+        if isinstance(text, str) and text.strip():
+            texts.append(text)
+    if not texts:
+        for container in (body, payload):
+            text = container.get("text") or container.get("prompt")
+            if isinstance(text, str) and text.strip():
+                texts.append(text)
+                break
+    return clean_user_prompt("\n".join(texts))
+
+
+def normalize_orca_provider(provider: Any) -> Tuple[str, str]:
+    """Map ``record_json.provider`` to the panel's existing agent vocabulary."""
+    raw = str(provider or "").strip().lower()
+    if raw == "opencode2":
+        raw = "opencode"
+    elif raw == "antigravity":
+        raw = "agy"
+    elif raw == "pi":
+        raw = "omp"
+    displays = {
+        "omp": "OMP",
+        "opencode": "OpenCode",
+        "agy": "Agy",
+        "claude": "Claude",
+        "codex": "Codex",
+        "grok": "Grok",
+        "hermes": "Hermes",
+        "cursor": "Cursor",
+        "cline": "Cline",
+    }
+    if not raw:
+        return "unknown", "Unknown"
+    display = displays.get(raw) or (raw[:1].upper() + raw[1:])
+    return raw, redact_secrets(display)[:40]
+
+
+def _orca_name_present(parent_fd: int, name: str) -> bool:
+    """True when a directory entry exists, including a symlink or a FIFO."""
+    try:
+        os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _orca_set_read_degraded(reason: str) -> None:
+    """Record why a read produced no/partial data (empty reason clears it)."""
+    global _ORCA_READ_DEGRADED
+    _ORCA_READ_DEGRADED = str(reason or "")[:120]
+
+
+def _orca_db_candidate_present(
+    db_path: Optional[str],
+    trust_root: Optional[str],
+    own: int,
+    trusted_uids: Sequence[int],
+) -> bool:
+    """Diagnostic only: is there a DB name to refuse?
+
+    A missing Orca install is not a degraded read, so an absent name must stay
+    silent; a name that exists but cannot be validated is a refusal and gets a
+    reason. This never decides trust — the descriptor checks still do that.
+    """
+    home = validated_home(own, trusted_uids)
+    root = trust_root if trust_root is not None else home
+    if not root:
+        return False
+    if db_path is not None:
+        if not db_path or not os.path.isabs(db_path):
+            return False
+        candidate = os.path.abspath(db_path)
+    else:
+        candidate = os.path.join(os.path.realpath(root), ".config", "orca", ORCA_STATE_DB_NAME)
+    try:
+        return os.path.lexists(candidate)
+    except OSError:
+        return False
+
+
+def read_orca_sessions(
+    db_path: Optional[str] = None,
+    now: Optional[float] = None,
+    trust_root: Optional[str] = None,
+    uid: Optional[int] = None,
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    """Read live Orca agent sessions from agent-session-domain.db (read-only).
+
+    Returns ``(db_readable, cards)``. ``db_readable`` is True only when the
+    validated domain DB was opened and queried cleanly; a missing/untrusted DB
+    or a deadline that fires reports False with no cards and no stderr noise.
+
+    The lease is on DESCRIPTORS: the root, ``.config``, ``.config/orca`` and the
+    DB are each opened relative to the validated parent, then every check —
+    regular file, owner, mode, realpath containment, ancestor chain — runs on the
+    open fd. The connection uses ``file:/proc/self/fd/<fd>?mode=ro`` so SQLite
+    reads the same inode that was validated. ``-wal``/``-shm`` are opened through
+    the same held directory descriptor and validated the same way. ``immutable=1``
+    is never used: the writer keeps its live state in the WAL.
+    """
+    own = os.getuid() if uid is None else uid
+    trusted_uids: Sequence[int] = (own, 0)
+    global _ORCA_DB_SKIPPED, _ORCA_READ_DEGRADED
+    _ORCA_DB_SKIPPED = 0
+    _ORCA_READ_DEGRADED = ""
+    held = _orca_hold_db_dir(db_path, trust_root, own, trusted_uids)
+    if held is None:
+        # Absent is normal (no Orca install); present-but-refused is a degraded
+        # read and must not look like "nothing was dropped".
+        if _orca_db_candidate_present(db_path, trust_root, own, trusted_uids):
+            _orca_set_read_degraded("state DB refused")
+        return False, []
+    dir_fd, db_name, root_real = held
+    db_fd: Optional[int] = None
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        db_fd = _orca_open_file_at(dir_fd, db_name, root_real, own, trusted_uids)
+        if db_fd is None:
+            # The directory may be fine and the DB simply absent (no Orca
+            # install): that is not a degraded read. A name that exists but
+            # cannot be validated is.
+            if _orca_name_present(dir_fd, db_name):
+                _orca_set_read_degraded("state DB refused")
+            return False, []
+        if not _orca_sidecars_trusted(dir_fd, db_name, root_real, own, trusted_uids):
+            _orca_set_read_degraded("state DB sidecar refused")
+            return False, []
+
+        db_uri = f"file:/proc/self/fd/{db_fd}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("PRAGMA query_only = ON;")
+        cur.execute("PRAGMA busy_timeout = 300;")
+        cur.execute("PRAGMA trusted_schema = OFF;")
+
+        budget = _tick_budget(ORCA_QUERY_SECONDS)
+        if budget <= 0:
+            _orca_set_read_degraded("read budget exhausted")
+            return False, []
+        deadline = time.monotonic() + budget
+        aborted = {"hit": False}
+
+        def _abort_on_deadline() -> int:
+            if time.monotonic() > deadline:
+                aborted["hit"] = True
+                return 1
+            return 0
+
+        conn.set_progress_handler(_abort_on_deadline, ORCA_QUERY_STEP_BUDGET)
+
+        required = ("agent_session_records", "journal_chat_state", "journal_items")
+        try:
+            present = {
+                r["name"]
+                for r in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?);",
+                    required,
+                )
+            }
+        except Exception:
+            _orca_set_read_degraded("schema query failed")
+            return False, []
+        if present != set(required):
+            _orca_set_read_degraded("state DB schema missing")
+            return False, []
+
+        now_ts = time.time() if now is None else float(now)
+        now_ms = int(now_ts * 1000)
+        cutoff_ms = now_ms - ORCA_RECENT_ACTIVE_SEC * 1000
+        # Bounded live slice: a live lease OR a recent update, newest first.
+        # Select ONLY the fields the card needs. The old reader pulled a 4 MiB
+        # substr of record_json and dropped the session when a large pasted
+        # lastTurn.prompt truncated the JSON; the bound is now applied to the
+        # whole record BEFORE extraction, and a non-text prompt is never
+        # serialised (objects/arrays would otherwise materialise first).
+        try:
+            candidate_rows = cur.execute(
+                "SELECT session_id, "
+                "  json_extract(record_json, '$.sessionId') AS record_session_id, "
+                "  json_extract(record_json, '$.provider') AS provider, "
+                "  json_extract(record_json, '$.location.workspaceId') AS workspace_id, "
+                "  json_extract(record_json, '$.location.workspaceKind') AS workspace_kind, "
+                "  COALESCE(json_extract(record_json, '$.updatedAt'), 0) AS updated_ms, "
+                "  json_extract(record_json, '$.lastTurn.state') AS last_state, "
+                "  json_extract(record_json, '$.lastTurn.at') AS last_turn_at, "
+                "  json_extract(record_json, '$.lastTurn.outcome') AS last_outcome, "
+                "  CASE json_type(record_json, '$.lastTurn.prompt') "
+                "    WHEN 'text' THEN substr(json_extract(record_json, '$.lastTurn.prompt'), 1, ?) "
+                "    ELSE '' END AS last_prompt, "
+                "  json_extract(record_json, '$.options.model') AS model, "
+                "  json_extract(record_json, '$.lease.claimStatus') AS claim_status, "
+                "  json_extract(record_json, '$.lease.ownerProcess.pid') AS owner_pid, "
+                "  json_extract(record_json, '$.lastRunPlacement.agent.pid') AS placement_pid "
+                "FROM agent_session_records "
+                "WHERE json_valid(record_json) "
+                "  AND length(record_json) <= ? "
+                "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
+                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?) "
+                "ORDER BY COALESCE(json_extract(record_json, '$.updatedAt'), 0) DESC "
+                "LIMIT ?;",
+                (ORCA_MAX_PROMPT_BYTES, ORCA_MAX_RECORD_BYTES, cutoff_ms, ORCA_MAX_CANDIDATES),
+            ).fetchall()
+        except Exception:
+            _orca_set_read_degraded("record query failed")
+            return False, []
+
+        # Count what the bounded slice leaves out, so the snapshot can show a
+        # degraded read/record count instead of quietly rendering fewer cards.
+        skipped_records = 0
+        try:
+            skipped_records += int(cur.execute(
+                "SELECT COUNT(*) FROM agent_session_records WHERE NOT json_valid(record_json);"
+            ).fetchone()[0] or 0)
+        except Exception:
+            pass
+        try:
+            skipped_records += int(cur.execute(
+                "SELECT COUNT(*) FROM agent_session_records "
+                "WHERE json_valid(record_json) AND length(record_json) > ? "
+                "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
+                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?);",
+                (ORCA_MAX_RECORD_BYTES, cutoff_ms),
+            ).fetchone()[0] or 0)
+            live_total = int(cur.execute(
+                "SELECT COUNT(*) FROM agent_session_records "
+                "WHERE json_valid(record_json) AND length(record_json) <= ? "
+                "  AND (json_extract(record_json, '$.lease.claimStatus') = 'live' "
+                "       OR COALESCE(json_extract(record_json, '$.updatedAt'), 0) >= ?);",
+                (ORCA_MAX_RECORD_BYTES, cutoff_ms),
+            ).fetchone()[0] or 0)
+            skipped_records += max(0, live_total - len(candidate_rows))
+        except Exception:
+            pass
+
+        candidates: List[Dict[str, Any]] = []
+        seen_ids: Set[str] = set()
+        for row in candidate_rows:
+            row_session_id = str(row["session_id"] or "").strip()
+            record_session_id = str(row["record_session_id"] or "").strip()
+            # Identity is the record's own session_id, never a re-derived or
+            # name-based key. The row key is only a fallback for an old record
+            # that predates the embedded id.
+            session_id = record_session_id or row_session_id
+            if not session_id or session_id in seen_ids:
+                skipped_records += 1
+                continue
+            seen_ids.add(session_id)
+            record = {
+                "sessionId": record_session_id or row_session_id,
+                "provider": row["provider"],
+                "location": {
+                    "workspaceId": row["workspace_id"],
+                    "workspaceKind": row["workspace_kind"],
+                },
+                "updatedAt": row["updated_ms"],
+                "lastTurn": {
+                    "state": row["last_state"],
+                    "at": row["last_turn_at"],
+                    "outcome": row["last_outcome"],
+                    "prompt": row["last_prompt"] or "",
+                },
+                "options": ({"model": row["model"]} if row["model"] is not None else {}),
+                "lease": {
+                    "claimStatus": row["claim_status"],
+                    "ownerProcess": {"pid": row["owner_pid"]},
+                },
+                "lastRunPlacement": {
+                    "agent": {"pid": row["placement_pid"]},
+                },
+            }
+            candidates.append({"session_id": session_id, "record": record})
+        if not candidates:
+            _ORCA_DB_SKIPPED = skipped_records
+            return True, []
+
+        ids = [c["session_id"] for c in candidates]
+        placeholders = ",".join("?" for _ in ids)
+        # ONE aggregate for every candidate session: running turn / live work /
+        # pending approval-question, plus the latest prompt row as a correlated
+        # subquery. journal_chat_state is joined by session_id. No journal_events
+        # or journal_text_tail payloads are selected.
+        aggregate: Dict[str, sqlite3.Row] = {}
+        try:
+            for row in cur.execute(
+                "SELECT j.session_id, "
+                "  MAX(CASE WHEN j.kind = 'turn' AND j.lifecycle_state = 'running' "
+                "      THEN 1 ELSE 0 END) AS running_turn, "
+                "  MAX(CASE WHEN j.live_work = 1 THEN 1 ELSE 0 END) AS live_work, "
+                "  MAX(CASE WHEN j.kind IN ('approval', 'question') "
+                "      AND j.lifecycle_state = 'pending' THEN 1 ELSE 0 END) AS pending_item, "
+                "  MAX(CASE WHEN j.kind = 'approval' AND j.lifecycle_state = 'pending' "
+                "      THEN 1 ELSE 0 END) AS pending_approval, "
+                "  MAX(CASE WHEN j.kind = 'question' AND j.lifecycle_state = 'pending' "
+                "      THEN 1 ELSE 0 END) AS pending_question, "
+                "  c.last_activity_at AS last_activity_at, "
+                "  (SELECT substr(p.payload_json, 1, %d) FROM journal_items p "
+                "     WHERE p.session_id = j.session_id AND p.hidden = 0 AND p.prompt = 1 "
+                "     ORDER BY p.sequence DESC, p.ordinal DESC LIMIT 1) AS prompt_payload "
+                "FROM journal_items j "
+                "LEFT JOIN journal_chat_state c ON c.session_id = j.session_id "
+                "WHERE j.hidden = 0 AND j.session_id IN (%s) "
+                "GROUP BY j.session_id;" % (ORCA_MAX_PROMPT_BYTES, placeholders),
+                tuple(ids),
+            ):
+                aggregate[str(row["session_id"])] = row
+        except Exception:
+            if aborted["hit"]:
+                _orca_set_read_degraded("query deadline")
+            else:
+                _orca_set_read_degraded("journal query failed")
+            _ORCA_DB_SKIPPED = skipped_records
+            return False, []
+
+        cards: List[Dict[str, Any]] = []
+        for candidate in candidates:
+            if aborted["hit"]:
+                _orca_set_read_degraded("query deadline")
+                _ORCA_DB_SKIPPED = skipped_records + max(0, len(candidates) - len(cards))
+                return False, []
+            session_id = candidate["session_id"]
+            record = candidate["record"]
+            agg = aggregate.get(session_id)
+            try:
+                lease = record.get("lease") if isinstance(record.get("lease"), dict) else {}
+                location = record.get("location") if isinstance(record.get("location"), dict) else {}
+                last_turn = record.get("lastTurn") if isinstance(record.get("lastTurn"), dict) else {}
+                options = record.get("options") if isinstance(record.get("options"), dict) else {}
+
+                agent, agent_display = normalize_orca_provider(record.get("provider"))
+
+                running_turn = bool(agg["running_turn"]) if agg is not None else False
+                live_work = bool(agg["live_work"]) if agg is not None else False
+                pending_item = bool(agg["pending_item"]) if agg is not None else False
+                pending_approval = bool(agg["pending_approval"]) if agg is not None else False
+                pending_question = bool(agg["pending_question"]) if agg is not None else False
+
+                last_state = str(last_turn.get("state") or "").strip().lower()
+                outcome = str(last_turn.get("outcome") or "").strip().lower()
+                updated_ms = record.get("updatedAt")
+                if not isinstance(updated_ms, (int, float)):
+                    updated_ms = last_turn.get("at")
+                updated_ts = (float(updated_ms) / 1000.0
+                              if isinstance(updated_ms, (int, float)) else None)
+                turn_ms = last_turn.get("at")
+                completed_ts = (float(turn_ms) / 1000.0
+                                if isinstance(turn_ms, (int, float)) else updated_ts)
+                recent = (
+                    completed_ts is not None
+                    and (now_ts - completed_ts) <= ORCA_RECENT_COMPLETED_SEC
+                    and (now_ts - completed_ts) >= -60
+                )
+
+                has_question = False
+                waiting_kind = None
+                if running_turn or live_work:
+                    status = "working"
+                    detail = "Live work" if live_work and not running_turn else "Turn running"
+                elif pending_item:
+                    status = "waiting"
+                    # Only a real question row carries the question affordance;
+                    # an approval row says "Waiting for approval" in detail.
+                    has_question = pending_question
+                    waiting_kind = ("approval" if pending_approval
+                                    else "question" if pending_question
+                                    else None)
+                    detail = ("Waiting for approval" if pending_approval
+                              else "Waiting for input" if pending_question
+                              else "Waiting for input")
+                elif outcome in ("failure", "cancellation"):
+                    status = "error"
+                    detail = ("Last turn failed" if outcome == "failure"
+                              else "Last turn cancelled")
+                elif last_state == "settled" and outcome == "success" and recent:
+                    status = "completed"
+                    detail = "Completed"
+                else:
+                    status = "idle"
+                    detail = "Ready for prompt"
+
+                # Settled sessions read lastTurn.prompt; live sessions read the
+                # latest journal prompt row. Both go through the same redaction
+                # and 400-char cap, and an empty result falls back once.
+                prompt_text = ""
+                if last_state == "settled":
+                    raw_prompt = last_turn.get("prompt")
+                    if isinstance(raw_prompt, str):
+                        prompt_text = clean_user_prompt(raw_prompt)
+                if not prompt_text and agg is not None:
+                    prompt_text = _orca_prompt_from_payload(agg["prompt_payload"])
+                if not prompt_text:
+                    raw_prompt = last_turn.get("prompt")
+                    if isinstance(raw_prompt, str):
+                        prompt_text = clean_user_prompt(raw_prompt)
+
+                workspace_id = str(location.get("workspaceId") or "").strip()
+                workspace_kind = str(location.get("workspaceKind") or "").strip()
+                worktree_path = ""
+                if "::" in workspace_id:
+                    worktree_path = workspace_id.split("::", 1)[1].strip()
+                repo_name = ""
+                clean_cwd = ""
+                if worktree_path:
+                    repo_name = redact_secrets(
+                        os.path.basename(worktree_path.rstrip("/"))
+                    )[:80]
+                    clean_cwd = redact_secrets(shorten_path(worktree_path))[:200]
+                if repo_name:
+                    workspace_label = f"Orca · {repo_name}"
+                elif workspace_kind == "folder":
+                    workspace_label = "Orca · folder"
+                else:
+                    workspace_label = "Orca"
+
+                if prompt_text:
+                    title = prompt_text
+                elif repo_name:
+                    title = f"{agent_display} in {repo_name}"
+                else:
+                    title = f"{agent_display} session"
+
+                model_name = options.get("model")
+                model_name = clean_model_name(model_name) if isinstance(model_name, str) else ""
+                model_name = redact_secrets(model_name)[:80]
+
+                owner = lease.get("ownerProcess") if isinstance(lease.get("ownerProcess"), dict) else {}
+                owner_pid = owner.get("pid")
+                if not isinstance(owner_pid, int) or owner_pid <= 0:
+                    owner_pid = None
+                if owner_pid is None:
+                    placement = (record.get("lastRunPlacement")
+                                 if isinstance(record.get("lastRunPlacement"), dict) else {})
+                    placement_agent = (placement.get("agent")
+                                       if isinstance(placement.get("agent"), dict) else {})
+                    placement_pid = placement_agent.get("pid")
+                    if isinstance(placement_pid, int) and placement_pid > 0:
+                        owner_pid = placement_pid
+
+                cards.append({
+                    "pane_id": f"orca:session:{session_id}",
+                    "pid": owner_pid,
+                    "origin": "orca",
+                    "origin_label": "Orca Session",
+                    "agent": agent,
+                    "agent_display": agent_display,
+                    "status": status,
+                    "title": title,
+                    "detail": detail,
+                    "cwd": clean_cwd,
+                    "repo": repo_name,
+                    "workspace": workspace_label,
+                    "tab": "Orca session",
+                    "pane_label": (workspace_kind.replace("-", " ")
+                                   if workspace_kind else "Orca session"),
+                    "focused": False,
+                    "model": model_name,
+                    "session_path": "",
+                    "has_question": has_question,
+                    # The panel keys its badge/affordance off this, not off the
+                    # generic `waiting` status: an approval is not a question.
+                    "waiting_kind": waiting_kind,
+                    "can_focus": False,
+                    "can_control": False,
+                    "_workspace_path": os.path.normpath(worktree_path) if worktree_path else "",
+                    # The join key that works for BOTH workspace kinds: the
+                    # `<repo-id>` / `folder:<uuid>` prefix before `::`. A
+                    # folder record has no path half, so path-only dedupe used
+                    # to miss it and let the terminal roster emit a second card.
+                    "_workspace_prefix": workspace_id.split("::", 1)[0],
+                    # 1:1 key for folder workspaces: a same-folder agent is only
+                    # suppressed when the roster terminal's process id matches
+                    # this. Prefix alone would collapse two agents in one folder.
+                    "_workspace_pid": owner_pid,
+                })
+                if len(cards) >= ORCA_MAX_CARDS:
+                    break
+            except Exception:
+                continue
+
+        _ORCA_DB_SKIPPED = skipped_records + max(0, len(candidates) - len(cards))
+        if aborted["hit"]:
+            _orca_set_read_degraded("query deadline")
+            return False, []
+        return True, cards
+    except Exception:
+        return False, []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if db_fd is not None:
+            try:
+                os.close(db_fd)
+            except OSError:
+                pass
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 def read_t3_agents(
@@ -5703,6 +6555,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
     """Discover AI agents running in normal terminal windows outside of Herdr."""
     standalone = []
     t3_fallback_standalone = []
+    orca_fallback_standalone = []
     t3_server_pid: Optional[int] = None
 
     for p in glob.glob("/proc/[0-9]*"):
@@ -5723,6 +6576,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
 
             is_in_herdr = any(hp in ancestor_pids for hp in herdr_server_pids)
             is_in_t3 = any(is_t3_process(a["cmd"], a.get("argv")) for a in ancestors)
+            is_in_orca = any(is_orca_process(a["cmd"], a.get("argv")) for a in ancestors)
             is_broker_child = any(
                 "daemon_broker" in a["cmd"] or "__omp_worker" in a["cmd"] or "runner-" in a["cmd"]
                 for a in ancestors
@@ -5843,6 +6697,39 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                 cwd = info.get("cwd", "")
                 repo_name = os.path.basename(cwd.rstrip("/")) if cwd else ""
                 clean_cwd = shorten_path(cwd)
+
+                # Orca native/ACP provider processes are children of the Orca
+                # window, not terminal windows. They must never surface as a
+                # generic "Terminal (Orca)" card: the DB reader owns them. If
+                # the DB is unreadable, keep an inert Orca card (origin and
+                # identity preserved, both controls hidden) exactly like T3's
+                # fallback, never a terminal card carrying the Orca window.
+                if is_in_orca:
+                    if not _ORCA_DB_READABLE:
+                        orca_fallback_standalone.append({
+                            "pane_id": f"orca:proc:{pid}",
+                            "pid": pid,
+                            "origin": "orca",
+                            "origin_label": "Orca Session",
+                            "agent": agent_type,
+                            "agent_display": agent_type.upper() if agent_type in ("omp", "pi") else agent_type.capitalize(),
+                            "status": "working" if info.get("state") in ("R", "D") else "idle",
+                            "title": (f"{agent_type.upper()} session in {repo_name}"
+                                      if repo_name else f"{agent_type.upper()} session"),
+                            "detail": "Orca native session",
+                            "cwd": clean_cwd,
+                            "repo": repo_name,
+                            "workspace": f"Orca · {repo_name}" if repo_name else "Orca",
+                            "tab": "Orca session",
+                            "pane_label": f"PID {pid}",
+                            "focused": False,
+                            "model": "",
+                            "session_path": "",
+                            "has_question": False,
+                            "can_focus": False,
+                            "can_control": False,
+                        })
+                    continue
 
                 term_name = None
                 for anc in ancestors:
@@ -6016,6 +6903,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
     else:
         standalone.extend(t3_fallback_standalone)
 
+    standalone.extend(orca_fallback_standalone)
     return standalone
 
 
@@ -6615,6 +7503,8 @@ def fetch_all_agents() -> Dict[str, Any]:
         ),
         "hermes_peers": peer_status,
         "orca_connected": bool(query_orca_terminals()),
+        "orca_skipped_records": _ORCA_DB_SKIPPED,
+        "orca_read_degraded": _ORCA_READ_DEGRADED,
         "summary": {
             "total": total,
             "working": working_count,
@@ -6728,6 +7618,17 @@ def focus_pane(target_id: str) -> Dict[str, Any]:
         return {"ok": False, "error": "Remote Hermes peer sessions are read-only"}
     if target_id.startswith("herdr-remote:"):
         return {"ok": False, "error": "Remote Herdr targets are read-only"}
+    if target_id.startswith("orca:"):
+        # The read-only Orca state DB carries no window, pane or terminal
+        # handle, so there is nothing safe to focus. Refuse explicitly instead
+        # of falling through to the Herdr socket and focusing an unrelated
+        # window (or reporting ok:true having focused nothing).
+        return {
+            "ok": False,
+            "target": target_id,
+            "error": ("Orca sessions have no focus target: the read-only state DB "
+                      "does not contain a window or pane handle"),
+        }
 
     clients = get_hypr_clients()
 
@@ -7454,6 +8355,24 @@ def kill_target(target_id: str) -> Dict[str, Any]:
         return {"ok": False, "error": "Remote Herdr targets are read-only"}
     if target_id.startswith("t3:"):
         return {"ok": False, "error": "T3 Code threads are managed inside T3 Code"}
+    if target_id.startswith("orca:"):
+        # Never forward an Orca target to a Herdr socket: the id belongs to a
+        # session the collector only reads from Orca's DB, and there is no
+        # resolved process/window identity to signal. Report the refusal as a
+        # skipped stop so the panel cannot show a silent success.
+        return {
+            "ok": False,
+            "target_id": target_id,
+            "code": "orca-read-only",
+            "error": "Orca sessions are managed inside Orca and cannot be stopped from the panel",
+            "signalled": False,
+            "status": "skipped",
+            "signal_skipped": "Orca sessions have no verifiable process identity here",
+            "window_closed": False,
+            "window_close_skipped": "signalling was skipped; not closing any window",
+            "killed_pids": [],
+            "skipped_pids": [],
+        }
 
     env = get_hypr_env()
 
@@ -7799,6 +8718,8 @@ def dump_status_json(data: Dict[str, Any]) -> str:
             if isinstance(row, dict)
         ],
         "orca_connected": bool(payload.get("orca_connected", False)),
+        "orca_skipped_records": _bounded_number(payload.get("orca_skipped_records") or 0),
+        "orca_read_degraded": _clip_text(payload.get("orca_read_degraded"), 120),
         "summary": counts,
         "agents": [],
         "workspaces": [],

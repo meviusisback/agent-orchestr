@@ -1,0 +1,226 @@
+[
+  {
+    "name": "Orca DB connection uses the validated descriptor",
+    "file": "agent_ctl.py",
+    "find": "        db_uri = f\"file:/proc/self/fd/{db_fd}?mode=ro\"\n",
+    "replace": "        db_uri = f\"file:{db_name}?mode=ro\"\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_connection_uri_is_the_validated_descriptor_read_only"
+  },
+  {
+    "name": "Orca DB read never uses immutable=1",
+    "file": "agent_ctl.py",
+    "find": "        db_uri = f\"file:/proc/self/fd/{db_fd}?mode=ro\"\n",
+    "replace": "        db_uri = f\"file:/proc/self/fd/{db_fd}?mode=ro&immutable=1\"\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_uncheckpointed_wal_rows_are_visible"
+  },
+  {
+    "name": "Orca sidecars are validated before the read",
+    "file": "agent_ctl.py",
+    "find": "        if not _orca_sidecars_trusted(dir_fd, db_name, root_real, own, trusted_uids):\n            _orca_set_read_degraded(\"state DB sidecar refused\")\n            return False, []\n",
+    "replace": "        if False:\n            _orca_set_read_degraded(\"state DB sidecar refused\")\n            return False, []\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_group_writable_sidecar_with_live_rows_is_refused"
+  },
+  {
+    "name": "Orca DB owner is checked on the descriptor",
+    "file": "agent_ctl.py",
+    "find": "    if info.st_uid != own:\n        raise _OrcaRefused(\"not owned by this user\")\n",
+    "replace": "    if False:\n        raise _OrcaRefused(\"not owned by this user\")\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_leaf_owner_check_uses_the_injected_uid_only"
+  },
+  {
+    "name": "Orca DB group/other write bit is refused",
+    "file": "agent_ctl.py",
+    "find": "    if stat.S_IMODE(info.st_mode) & HERMES_CONFINE_MODE:\n        raise _OrcaRefused(\"group/other writable\")\n",
+    "replace": "    if False:\n        raise _OrcaRefused(\"group/other writable\")\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_group_writable_db_is_refused"
+  },
+  {
+    "name": "Orca DB opens with O_NOFOLLOW",
+    "file": "agent_ctl.py",
+    "find": "            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,\n            dir_fd=parent_fd,\n",
+    "replace": "            os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK,\n            dir_fd=parent_fd,\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_symlinked_db_is_refused"
+  },
+  {
+    "name": "Orca config directory levels open with O_NOFOLLOW",
+    "file": "agent_ctl.py",
+    "find": "            name,\n            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,\n            dir_fd=parent_fd,\n",
+    "replace": "            name,\n            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,\n            dir_fd=parent_fd,\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_symlinked_orca_config_directory_is_refused"
+  },
+  {
+    "name": "card identity is the record session_id",
+    "file": "agent_ctl.py",
+    "find": "            session_id = record_session_id or row_session_id\n",
+    "replace": "            session_id = row_session_id\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_card_identity_is_the_record_session_id_not_the_row_key"
+  },
+  {
+    "name": "pending approval/question maps to waiting",
+    "file": "agent_ctl.py",
+    "find": "                elif pending_item:\n",
+    "replace": "                elif False:\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_running_approval_question_error_completed_and_open_is_not_waiting"
+  },
+  {
+    "name": "lastTurn.state=open alone never means waiting",
+    "file": "agent_ctl.py",
+    "find": "                elif pending_item:\n",
+    "replace": "                elif pending_item or last_state == \"open\":\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_running_approval_question_error_completed_and_open_is_not_waiting"
+  },
+  {
+    "name": "settled sessions read lastTurn.prompt, live sessions read the journal prompt",
+    "file": "agent_ctl.py",
+    "find": "                if last_state == \"settled\":\n                    raw_prompt = last_turn.get(\"prompt\")\n",
+    "replace": "                if True:\n                    raw_prompt = last_turn.get(\"prompt\")\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_prompt_choice_settled_vs_live_redaction_and_cap"
+  },
+  {
+    "name": "Orca DB cards are not focusable",
+    "file": "agent_ctl.py",
+    "find": "                    \"can_focus\": False,\n                    \"can_control\": False,\n                    \"_workspace_path\": os.path.normpath(worktree_path) if worktree_path else \"\",\n",
+    "replace": "                    \"can_focus\": True,\n                    \"can_control\": False,\n                    \"_workspace_path\": os.path.normpath(worktree_path) if worktree_path else \"\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_running_approval_question_error_completed_and_open_is_not_waiting"
+  },
+  {
+    "name": "Orca DB cards are not controllable",
+    "file": "agent_ctl.py",
+    "find": "                    \"can_focus\": False,\n                    \"can_control\": False,\n                    \"_workspace_path\": os.path.normpath(worktree_path) if worktree_path else \"\",\n",
+    "replace": "                    \"can_focus\": False,\n                    \"can_control\": True,\n                    \"_workspace_path\": os.path.normpath(worktree_path) if worktree_path else \"\",\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_running_approval_question_error_completed_and_open_is_not_waiting"
+  },
+  {
+    "name": "DB card wins over the CLI card for the same worktree",
+    "file": "agent_ctl.py",
+    "find": "            if db_readable and cwd and os.path.normpath(cwd) in db_workspace_paths:\n                continue\n",
+    "replace": "            if False:\n                continue\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_db_card_wins_when_cli_describes_the_same_worktree"
+  },
+  {
+    "name": "Orca ACP process never becomes a generic terminal card",
+    "file": "agent_ctl.py",
+    "find": "                if is_in_orca:\n                    if not _ORCA_DB_READABLE:\n",
+    "replace": "                if False:\n                    if not _ORCA_DB_READABLE:\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_acp_process_under_orca_never_becomes_a_generic_terminal_card"
+  },
+  {
+    "name": "focus refuses an orca: target",
+    "file": "agent_ctl.py",
+    "find": "    if target_id.startswith(\"orca:\"):\n        # The read-only Orca state DB carries no window, pane or terminal\n",
+    "replace": "    if target_id.startswith(\"__never_orca__:\"):\n        # The read-only Orca state DB carries no window, pane or terminal\n",
+    "test": "tests.test_orca_sessions.TestOrcaControlRefusals.test_orca_focus_and_kill_refuse_without_touching_a_socket"
+  },
+  {
+    "name": "kill refuses an orca: target",
+    "file": "agent_ctl.py",
+    "find": "    if target_id.startswith(\"orca:\"):\n        # Never forward an Orca target to a Herdr socket: the id belongs to a\n",
+    "replace": "    if target_id.startswith(\"__never_orca__:\"):\n        # Never forward an Orca target to a Herdr socket: the id belongs to a\n",
+    "test": "tests.test_orca_sessions.TestOrcaControlRefusals.test_orca_focus_and_kill_refuse_without_touching_a_socket"
+  },
+  {
+    "name": "an approval row does not claim the question affordance",
+    "file": "agent_ctl.py",
+    "find": "                    has_question = pending_question\n",
+    "replace": "                    has_question = True\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_running_approval_question_error_completed_and_open_is_not_waiting"
+  },
+  {
+    "name": "skipped record count is carried, not zeroed",
+    "file": "agent_ctl.py",
+    "find": "            except Exception:\n                continue\n\n        _ORCA_DB_SKIPPED = skipped_records + max(0, len(candidates) - len(cards))\n",
+    "replace": "            except Exception:\n                continue\n\n        _ORCA_DB_SKIPPED = 0\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_malformed_record_is_counted_as_degraded_not_silently_dropped"
+  },
+  {
+    "name": "folder dedupe normally requires a matching pid",
+    "file": "agent_ctl.py",
+    "find": "                if term_pid is not None and card_pids and term_pid in card_pids:\n                    continue\n",
+    "replace": "                if term_pid is not None:\n                    continue\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_two_agents_in_the_same_folder_keep_their_own_cards"
+  },
+  {
+    "name": "prefix fallback only when neither side has a pid",
+    "file": "agent_ctl.py",
+    "find": "                if term_pid is None and not card_pids:\n                    continue\n",
+    "replace": "                if False:\n                    continue\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_folder_workspace_prefix_dedupes_when_neither_side_has_a_pid"
+  },
+  {
+    "name": "folder card carries its workspace pid",
+    "file": "agent_ctl.py",
+    "find": "                    \"_workspace_pid\": owner_pid,\n",
+    "replace": "                    \"_workspace_pid\": None,\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_two_agents_in_the_same_folder_keep_their_own_cards"
+  },
+  {
+    "name": "lastRunPlacement pid backs a missing lease owner pid",
+    "file": "agent_ctl.py",
+    "find": "                if owner_pid is None:\n                    placement = (record.get(\"lastRunPlacement\")\n",
+    "replace": "                if False:\n                    placement = (record.get(\"lastRunPlacement\")\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_folder_uses_last_run_placement_pid_when_owner_is_absent"
+  },
+  {
+    "name": "panel footer surfaces orca_skipped_records",
+    "file": "Panel.qml",
+    "find": "    if (orcaSkipped > 0) {\n",
+    "replace": "    if (False) {\n",
+    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_footer_reads_orca_skipped_records_and_reason"
+  },
+  {
+    "name": "waiting cards carry waiting_kind for the badge",
+    "file": "agent_ctl.py",
+    "find": "                    \"waiting_kind\": waiting_kind,\n",
+    "replace": "                    \"waiting_kind\": None,\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_running_approval_question_error_completed_and_open_is_not_waiting"
+  },
+  {
+    "name": "approval badge is APPROVAL, not PROMPT",
+    "file": "Model.js",
+    "find": "    return String(waitingKind || \"\").toLowerCase() === \"approval\" ? \"APPROVAL\" : \"PROMPT\"\n",
+    "replace": "    return \"PROMPT\"\n",
+    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_passes_waiting_kind_to_the_badge"
+  },
+  {
+    "name": "a failed read records a reason",
+    "file": "agent_ctl.py",
+    "find": "            _orca_set_read_degraded(\"state DB schema missing\")\n",
+    "replace": "            _orca_set_read_degraded(\"\")\n",
+    "test": "tests.test_orca_sessions.TestOrcaReaderConfinement.test_missing_schema_reports_a_read_reason"
+  },
+  {
+    "name": "record_json is bounded before json_extract",
+    "file": "agent_ctl.py",
+    "find": "                (ORCA_MAX_PROMPT_BYTES, ORCA_MAX_RECORD_BYTES, cutoff_ms, ORCA_MAX_CANDIDATES),\n",
+    "replace": "                (ORCA_MAX_PROMPT_BYTES, 10 ** 12, cutoff_ms, ORCA_MAX_CANDIDATES),\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_oversized_record_is_skipped_before_extraction"
+  },
+  {
+    "name": "non-text prompts are never serialised",
+    "file": "agent_ctl.py",
+    "find": "                \"  CASE json_type(record_json, '$.lastTurn.prompt') \"\n",
+    "replace": "                \"  CASE 'text' \"\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_non_text_prompt_is_never_serialised"
+  },
+  {
+    "name": "a known pid with an unknown DB pid is not suppressed",
+    "file": "agent_ctl.py",
+    "find": "                if term_pid is not None and card_pids and term_pid in card_pids:\n                    continue\n",
+    "replace": "                if term_pid is not None:\n                    continue\n",
+    "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_known_terminal_pid_with_unknown_db_pid_is_not_suppressed"
+  },
+  {
+    "name": "card cap overflow is counted as skipped records",
+    "file": "agent_ctl.py",
+    "find": "            except Exception:\n                continue\n\n        _ORCA_DB_SKIPPED = skipped_records + max(0, len(candidates) - len(cards))\n",
+    "replace": "            except Exception:\n                continue\n\n        _ORCA_DB_SKIPPED = skipped_records\n",
+    "test": "tests.test_orca_sessions.TestOrcaStateMapping.test_card_cap_overflow_is_counted"
+  },
+  {
+    "name": "panel footer surfaces the read failure reason",
+    "file": "Panel.qml",
+    "find": "    if (orcaReason) return \"Orca read degraded: \" + orcaReason\n",
+    "replace": "    if (False) return \"Orca read degraded: \" + orcaReason\n",
+    "test": "tests.test_orca_sessions.TestOrcaPanelWiring.test_panel_footer_reads_orca_skipped_records_and_reason"
+  }
+]
