@@ -278,7 +278,7 @@ def read_confined_text(
     *,
     roots: Optional[Sequence[str]] = None,
     trust_root: str = "/",
-    ancestor_uids: Optional[Sequence[int]] = None,
+    ancestor_uids: Sequence[int] = (os.geteuid(), 0),
     uid: Optional[int] = None,
     home: Optional[str] = None,
 ) -> Optional[str]:
@@ -291,6 +291,10 @@ def read_confined_text(
     — a planted FIFO passes every path check and would wedge the open forever.
     An unresolvable fd reference FAILS CLOSED rather than skipping the only half
     that sees a swapped directory or mount point.
+
+    `ancestor_uids` is the injectable trust anchor for the ancestor walk; the
+    default is (us, root). A mapped-uid sandbox injects the uid `/` shows there
+    instead of the guard being weakened.
     """
     own = os.getuid() if uid is None else uid
     trusted_uids: Sequence[int] = (own, 0) if ancestor_uids is None else tuple(ancestor_uids)
@@ -2964,7 +2968,10 @@ def get_process_open_session(pid: int) -> Optional[str]:
 # "working" would otherwise stick around forever. The detail line is
 # hook-supplied free text (a tool name, a permission prompt), so it runs through
 # the same first-line and secret-redaction pass as every other agent detail.
-def read_claude_hook_status(pid: int) -> Optional[Dict[str, str]]:
+def read_claude_hook_status(
+    pid: int,
+    ancestor_uids: Sequence[int] = (os.geteuid(), 0),
+) -> Optional[Dict[str, str]]:
     """Read one Claude hook status file through the strict confined reader.
 
     The hook writes these files with mktemp+mv (0600), but this side must not
@@ -2974,6 +2981,11 @@ def read_claude_hook_status(pid: int) -> Optional[Dict[str, str]]:
     containment, owner-only mode and a byte ceiling — closes the TOCTOU window
     the old islink/stat-then-plain-open sequence left open, and rejects a
     future-dated or non-finite timestamp.
+
+    `ancestor_uids` is the injectable trust anchor (same contract as the Pi
+    session reader and `resolve_orca_cli`): a bwrap user namespace maps root to
+    another uid, so a caller that knows the sandbox shape can pass that uid
+    instead of the guard being weakened. Production passes nothing.
     """
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return None
@@ -2982,6 +2994,7 @@ def read_claude_hook_status(pid: int) -> Optional[Dict[str, str]]:
         text = read_confined_text(
             "claude-status", path,
             roots=[os.path.realpath(CLAUDE_HOOK_STATUS_DIR)],
+            ancestor_uids=ancestor_uids,
         )
     except Exception:
         return None
