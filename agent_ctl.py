@@ -131,7 +131,13 @@ class _SwappedFile(Exception):
 
 
 def _trusted_dir(path: str, ancestor_uids: Sequence[int], trust_mode: int = HERMES_CONFINE_MODE) -> bool:
-    """True when `path` is an existing directory, ours-or-root owned, not group/other writable."""
+    """True when `path` is ours-or-root owned and not group/other writable.
+
+    A sticky directory is the same safe-parent exception the CLI and journal
+    trust walks already use: /tmp is world-writable, but another user cannot
+    rename or replace an entry this uid owns there. That is what lets a
+    TMPDIR-backed `$HOME` be validated without weakening a non-sticky parent.
+    """
     try:
         info = os.stat(path)
     except OSError:
@@ -140,7 +146,9 @@ def _trusted_dir(path: str, ancestor_uids: Sequence[int], trust_mode: int = HERM
         return False
     if info.st_uid not in ancestor_uids:
         return False
-    return not (stat.S_IMODE(info.st_mode) & trust_mode)
+    if not (stat.S_IMODE(info.st_mode) & trust_mode):
+        return True
+    return bool(info.st_mode & stat.S_ISVTX)
 
 
 def _chain_trusted(path: str, ancestor_uids: Sequence[int], trust_root: str) -> bool:
@@ -3050,7 +3058,7 @@ def _session_candidates_for_cwd(
         return []
 
 
-def find_session_for_process(agent_type: str, pid: int, cwd: str, claimed_sessions: Set[str], argv: Optional[List[str]] = None) -> Optional[str]:
+def find_session_for_process(agent_type: str, pid: int, cwd: str, claimed_sessions: Set[str], argv: Optional[List[str]] = None, ancestor_uids: Optional[Sequence[int]] = None) -> Optional[str]:
     """Find active or recent session file strictly belonging to this specific process."""
     if agent_type == "grok":
         # 1. The live roster is authoritative: it is keyed by the session's own
@@ -3076,7 +3084,8 @@ def find_session_for_process(agent_type: str, pid: int, cwd: str, claimed_sessio
     if agent_type == "pi":
         # Pi keeps its own root and must be read through held descriptors, not
         # a raw path that can be swapped for a symlink or another tool's JSONL.
-        return _pi_session_for_process(pid, cwd, claimed_sessions)
+        return _pi_session_for_process(
+            pid, cwd, claimed_sessions, ancestor_uids=ancestor_uids)
 
     if agent_type == "omp":
         # 1. Check PTS terminal session mapping in ~/.omp/agent/terminal-sessions/pts-<N>
@@ -3146,7 +3155,7 @@ def match_hypr_client_for_terminal(ancestor_pids: List[int], cwd: str, agent_typ
     return candidates[0]
 
 
-def find_latest_session_for_cwd(agent_type: str, cwd: str, claimed_sessions: Optional[Set[str]] = None) -> Optional[str]:
+def find_latest_session_for_cwd(agent_type: str, cwd: str, claimed_sessions: Optional[Set[str]] = None, ancestor_uids: Optional[Sequence[int]] = None) -> Optional[str]:
     """Find the most recent session file matching a working directory that is not already claimed."""
     claimed = claimed_sessions or set()
     if agent_type == "grok":
@@ -3161,7 +3170,7 @@ def find_latest_session_for_cwd(agent_type: str, cwd: str, claimed_sessions: Opt
         # Exact encoded cwd only: a session for another directory is a wrong
         # card, not a fallback. The old basename glob let a/work and b/work
         # compete on mtime.
-        return _pi_latest_session_for_cwd(cwd, claimed)
+        return _pi_latest_session_for_cwd(cwd, claimed, ancestor_uids=ancestor_uids)
     sessions_dir = _agent_sessions_dir(agent_type)
     if sessions_dir and os.path.exists(sessions_dir):
         for m in _session_candidates_for_cwd(sessions_dir, cwd, fallback_any=True):
@@ -3425,10 +3434,13 @@ def extract_omp_task_from_session(
 
 def extract_pi_task_from_session(
     session_path: str,
+    ancestor_uids: Optional[Sequence[int]] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
     """Pi session enrichment through held descriptors; no model fallback."""
     return _extract_jsonl_session_task(
-        session_path, open_reader=lambda: _pi_open_session_reader(session_path))
+        session_path,
+        open_reader=lambda: _pi_open_session_reader(
+            session_path, ancestor_uids=ancestor_uids))
 
 
 def get_all_hermes_dbs(hermes_home: Optional[str] = None, hermes_profile: Optional[str] = None) -> List[Tuple[str, str]]:
@@ -5922,15 +5934,27 @@ def _pi_session_dir_name(cwd: str) -> Optional[str]:
     return "--" + normal.strip("/").replace("/", "-") + "--"
 
 
-def _pi_sessions_root_fd(sessions_dir: Optional[str] = None) -> Optional[Tuple[int, str, str]]:
+def _pi_trusted_uids(ancestor_uids: Optional[Sequence[int]]) -> Tuple[int, ...]:
+    """Owners accepted by the Pi trust walk, or the injected sandbox anchor."""
+    return ((os.geteuid(), 0)
+            if ancestor_uids is None else tuple(ancestor_uids))
+
+
+def _pi_sessions_root_fd(
+    sessions_dir: Optional[str] = None,
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Optional[Tuple[int, str, str]]:
     """Open and HOLD Pi's session root through its validated home chain.
 
     Returns ``(root_fd, home_real, sessions_rel)`` or None. Every component
     below the validated home is opened O_DIRECTORY|O_NOFOLLOW through its
     parent, so a symlinked root or ancestor is refused rather than followed.
+    `ancestor_uids` is the injectable trust anchor (same contract as the Orca
+    CLI): a bwrap user namespace maps root to another uid, and a caller that
+    knows the sandbox shape can pass that uid instead of weakening the guard.
     """
     own = os.getuid()
-    trusted_uids: Sequence[int] = (own, 0)
+    trusted_uids = _pi_trusted_uids(ancestor_uids)
     home = validated_home(own, trusted_uids)
     if not home:
         return None
@@ -5995,14 +6019,15 @@ def _pi_entries_in_dir(
 
 def _pi_session_candidates(
     cwd: str,
+    ancestor_uids: Optional[Sequence[int]] = None,
 ) -> List[Tuple[float, str]]:
     """Pi sessions for one cwd, from the exact encoded directory only."""
-    held = _pi_sessions_root_fd()
+    held = _pi_sessions_root_fd(ancestor_uids=ancestor_uids)
     if held is None:
         return []
     root_fd, root_real, rel = held
     own = os.getuid()
-    trusted_uids: Sequence[int] = (own, 0)
+    trusted_uids = _pi_trusted_uids(ancestor_uids)
     entries: List[Tuple[float, str]] = []
     try:
         cwd_dir = _pi_session_dir_name(cwd)
@@ -6023,14 +6048,17 @@ def _pi_session_candidates(
     return entries
 
 
-def _pi_session_file_fd(session_path: str) -> Optional[int]:
+def _pi_session_file_fd(
+    session_path: str,
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Optional[int]:
     """Open one Pi session file through held root/directory descriptors."""
-    held = _pi_sessions_root_fd()
+    held = _pi_sessions_root_fd(ancestor_uids=ancestor_uids)
     if held is None:
         return None
     root_fd, root_real, rel = held
     own = os.getuid()
-    trusted_uids: Sequence[int] = (own, 0)
+    trusted_uids = _pi_trusted_uids(ancestor_uids)
     base = os.path.join(root_real, rel)
     try:
         relative = os.path.relpath(os.path.abspath(session_path), base)
@@ -6068,9 +6096,12 @@ def _pi_session_file_fd(session_path: str) -> Optional[int]:
                 pass
 
 
-def _pi_open_session_reader(session_path: str):
+def _pi_open_session_reader(
+    session_path: str,
+    ancestor_uids: Optional[Sequence[int]] = None,
+):
     """Text reader on the validated Pi descriptor; refuses a swapped path."""
-    fd = _pi_session_file_fd(session_path)
+    fd = _pi_session_file_fd(session_path, ancestor_uids=ancestor_uids)
     if fd is None:
         raise OSError("pi session refused")
     return os.fdopen(fd, "r", encoding="utf-8", errors="replace")
@@ -6081,10 +6112,11 @@ def _pi_latest_session_for_cwd(
     claimed: Optional[Set[str]] = None,
     *,
     min_mtime: Optional[float] = None,
+    ancestor_uids: Optional[Sequence[int]] = None,
 ) -> Optional[str]:
     """Newest unclaimed Pi session for `cwd`, or None."""
     claimed = claimed or set()
-    for mtime, path in _pi_session_candidates(cwd):
+    for mtime, path in _pi_session_candidates(cwd, ancestor_uids=ancestor_uids):
         if path in claimed:
             continue
         if min_mtime is not None and mtime < min_mtime:
@@ -6093,11 +6125,16 @@ def _pi_latest_session_for_cwd(
     return None
 
 
-def _pi_session_for_process(pid: int, cwd: str, claimed_sessions: Set[str]) -> Optional[str]:
+def _pi_session_for_process(
+    pid: int,
+    cwd: str,
+    claimed_sessions: Set[str],
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Optional[str]:
     """Pi session owned by one process: its open descriptor, else its cwd."""
     open_session = get_process_open_session(pid)
     if open_session and open_session not in claimed_sessions:
-        fd = _pi_session_file_fd(open_session)
+        fd = _pi_session_file_fd(open_session, ancestor_uids=ancestor_uids)
         if fd is not None:
             try:
                 os.close(fd)
@@ -6107,7 +6144,8 @@ def _pi_session_for_process(pid: int, cwd: str, claimed_sessions: Set[str]) -> O
     p_start = get_process_start_time(pid)
     if p_start <= 0:
         return None
-    return _pi_latest_session_for_cwd(cwd, claimed_sessions, min_mtime=p_start - 5.0)
+    return _pi_latest_session_for_cwd(
+        cwd, claimed_sessions, min_mtime=p_start - 5.0, ancestor_uids=ancestor_uids)
 
 
 def _orca_hold_db_dir(

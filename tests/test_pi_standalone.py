@@ -198,6 +198,7 @@ class TestLabelAgreement(unittest.TestCase):
 class TestPiSessionSource(unittest.TestCase):
     def setUp(self):
         self.home = _temp_home(self)
+        self.anchor = (os.geteuid(), os.stat("/").st_uid)
         home_patch = mock.patch.object(ac, "validated_home", return_value=self.home)
         home_patch.start()
         self.addCleanup(home_patch.stop)
@@ -221,6 +222,41 @@ class TestPiSessionSource(unittest.TestCase):
 
     def _patched_dirs(self):
         return mock.patch.multiple(ac, PI_SESSIONS_DIR=self.pi_dir, OMP_SESSIONS_DIR=self.omp_dir)
+
+    def test_mapped_root_uid_anchor_threads_through_the_pi_reader(self):
+        # A bwrap user namespace makes `/` a uid other than 0. On this host
+        # use a sentinel so the test proves the anchor is threaded, not that 0
+        # happens to be in both the default and the injected tuple.
+        mapped = self.anchor if self.anchor[1] != 0 else (self.anchor[0], 424242)
+        with mock.patch.object(ac, "validated_home", return_value=None) as validated:
+            self.assertIsNone(ac._pi_sessions_root_fd(ancestor_uids=mapped))
+            validated.assert_called_once_with(os.getuid(), mapped)
+        with self._patched_dirs():
+            self.assertEqual(
+                ac.find_latest_session_for_cwd("pi", self.cwd, ancestor_uids=mapped),
+                self.pi_session)
+            self.assertEqual(
+                ac.extract_pi_task_from_session(
+                    self.pi_session, ancestor_uids=mapped)[2],
+                "deepseek-v4.1-flash")
+            with mock.patch.object(ac, "get_process_open_session", return_value=None), \
+                 mock.patch.object(ac, "get_process_start_time", return_value=time.time() - 1):
+                self.assertEqual(
+                    ac.find_session_for_process(
+                        "pi", 500, self.cwd, set(), ancestor_uids=mapped),
+                    self.pi_session)
+
+    def test_sticky_tmp_parent_is_trusted_but_plain_writable_is_not(self):
+        # A TMPDIR-backed home needs /tmp to be a safe parent; the sticky bit
+        # is what makes that safe. A plain 0777 directory stays refused.
+        sticky = os.path.join(self.home, "sticky")
+        plain = os.path.join(self.home, "plain")
+        os.mkdir(sticky, 0o1777)
+        os.chmod(sticky, 0o1777)
+        os.mkdir(plain, 0o777)
+        os.chmod(plain, 0o777)
+        self.assertTrue(ac._trusted_dir(sticky, (os.getuid(),)))
+        self.assertFalse(ac._trusted_dir(plain, (os.getuid(),)))
 
     def test_latest_session_is_read_from_the_tool_own_root(self):
         with self._patched_dirs():
@@ -298,6 +334,7 @@ class TestPiSessionSource(unittest.TestCase):
         secret_session = os.path.join(_pi_dir_for(self.pi_dir, self.cwd), "secret.jsonl")
         _write_session(secret_session, self.cwd, "modelId", "sk-live-abcdefghijklmnop")
         model = ac.extract_pi_task_from_session(secret_session)[2]
+        self.assertIsInstance(model, str)
         self.assertIn("REDACTED", model)
         self.assertNotIn("abcdefghijklmnop", model)
 
@@ -397,6 +434,7 @@ class TestStandalonePiCard(unittest.TestCase):
 
     def setUp(self):
         self.home = _temp_home(self)
+        self.anchor = (os.geteuid(), os.stat("/").st_uid)
         home_patch = mock.patch.object(ac, "validated_home", return_value=self.home)
         home_patch.start()
         self.addCleanup(home_patch.stop)

@@ -457,8 +457,8 @@
   {
     "name": "pi never inherits the omp default model",
     "file": "agent_ctl.py",
-    "find": "    return _extract_jsonl_session_task(\n        session_path, open_reader=lambda: _pi_open_session_reader(session_path))\n",
-    "replace": "    return _extract_jsonl_session_task(\n        session_path, get_omp_default_model, open_reader=lambda: _pi_open_session_reader(session_path))\n",
+    "find": "    return _extract_jsonl_session_task(\n        session_path,\n        open_reader=lambda: _pi_open_session_reader(\n            session_path, ancestor_uids=ancestor_uids))\n",
+    "replace": "    return _extract_jsonl_session_task(\n        session_path,\n        get_omp_default_model,\n        open_reader=lambda: _pi_open_session_reader(\n            session_path, ancestor_uids=ancestor_uids))\n",
     "test": "tests.test_pi_standalone.TestPiSessionSource.test_pi_reads_modelId_and_has_no_default_model"
   },
   {
@@ -520,8 +520,8 @@
   {
     "name": "pi session files are opened through the validated descriptor",
     "file": "agent_ctl.py",
-    "find": "def _pi_open_session_reader(session_path: str):\n    \"\"\"Text reader on the validated Pi descriptor; refuses a swapped path.\"\"\"\n    fd = _pi_session_file_fd(session_path)\n    if fd is None:\n        raise OSError(\"pi session refused\")\n    return os.fdopen(fd, \"r\", encoding=\"utf-8\", errors=\"replace\")\n",
-    "replace": "def _pi_open_session_reader(session_path: str):\n    \"\"\"Text reader on the validated Pi descriptor; refuses a swapped path.\"\"\"\n    return open(session_path, \"r\", encoding=\"utf-8\", errors=\"replace\")\n",
+    "find": "def _pi_open_session_reader(\n    session_path: str,\n    ancestor_uids: Optional[Sequence[int]] = None,\n):\n    \"\"\"Text reader on the validated Pi descriptor; refuses a swapped path.\"\"\"\n    fd = _pi_session_file_fd(session_path, ancestor_uids=ancestor_uids)\n    if fd is None:\n        raise OSError(\"pi session refused\")\n    return os.fdopen(fd, \"r\", encoding=\"utf-8\", errors=\"replace\")\n",
+    "replace": "def _pi_open_session_reader(\n    session_path: str,\n    ancestor_uids: Optional[Sequence[int]] = None,\n):\n    \"\"\"Text reader on the validated Pi descriptor; refuses a swapped path.\"\"\"\n    return open(session_path, \"r\", encoding=\"utf-8\", errors=\"replace\")\n",
     "test": "tests.test_pi_standalone.TestPiSessionSource.test_symlinked_or_writable_session_file_is_refused"
   },
   {
@@ -555,7 +555,7 @@
   {
     "name": "pi ignores an out-of-root transcript fd",
     "file": "agent_ctl.py",
-    "find": "    open_session = get_process_open_session(pid)\n    if open_session and open_session not in claimed_sessions:\n        fd = _pi_session_file_fd(open_session)\n        if fd is not None:\n            try:\n                os.close(fd)\n            except OSError:\n                pass\n            return open_session\n",
+    "find": "    open_session = get_process_open_session(pid)\n    if open_session and open_session not in claimed_sessions:\n        fd = _pi_session_file_fd(open_session, ancestor_uids=ancestor_uids)\n        if fd is not None:\n            try:\n                os.close(fd)\n            except OSError:\n                pass\n            return open_session\n",
     "replace": "    open_session = get_process_open_session(pid)\n    if open_session and open_session not in claimed_sessions:\n        return open_session\n",
     "test": "tests.test_pi_standalone.TestPiSessionSource.test_a_pi_process_holding_an_omp_fd_does_not_borrow_it"
   },
@@ -586,5 +586,19 @@
     "find": "        fd = _orca_open_file_at(dir_fd, name, root_real, own, trusted_uids)\n        if fd is None:\n            continue\n",
     "replace": "        fd = os.open(os.path.join(root_real, rel_dir, name), os.O_RDONLY)\n        if fd is None:\n            continue\n",
     "test": "tests.test_pi_standalone.TestPiSessionSource.test_symlinked_pi_session_is_not_stat_ed_or_listed"
+  },
+  {
+    "name": "pi reader threads the injected ancestor uid anchor",
+    "file": "agent_ctl.py",
+    "find": "    trusted_uids = _pi_trusted_uids(ancestor_uids)\n    home = validated_home(own, trusted_uids)\n",
+    "replace": "    trusted_uids = _pi_trusted_uids(ancestor_uids)\n    home = validated_home(own, (own, 0))\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_mapped_root_uid_anchor_threads_through_the_pi_reader"
+  },
+  {
+    "name": "sticky parent remains a safe home ancestor",
+    "file": "agent_ctl.py",
+    "find": "    if not (stat.S_IMODE(info.st_mode) & trust_mode):\n        return True\n    return bool(info.st_mode & stat.S_ISVTX)\n",
+    "replace": "    return not (stat.S_IMODE(info.st_mode) & trust_mode)\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_sticky_tmp_parent_is_trusted_but_plain_writable_is_not"
   }
 ]
