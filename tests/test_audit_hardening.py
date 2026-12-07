@@ -68,11 +68,20 @@ def _scratch_status_dir(home: str) -> str:
 
 # `/` reads as uid 0 on a normal host and as another uid under a bwrap/user
 # namespace. Production keeps (euid, 0); the fixture injects the uid this
-# namespace actually shows. When `/` really is 0 there is no mapped shape to
-# observe, so use a sentinel and make the stat for `/` report it — otherwise the
-# positive test would pass because 0 is in both the default and injected tuple.
-_REAL_ROOT_UID = os.stat("/").st_uid
-MAPPED_ROOT_UID = _REAL_ROOT_UID if _REAL_ROOT_UID != 0 else 424242
+# namespace actually shows. If `/` reads as 0 or as our own euid, the default
+# tuple would already accept it, so use a sentinel instead — otherwise the
+# positive test would pass without the injected anchor and prove nothing.
+def _mapped_root_uid() -> int:
+    shown = os.stat("/").st_uid
+    if shown not in (0, os.geteuid()):
+        return shown
+    for candidate in (424242, 65534, 424243):
+        if candidate not in (0, os.geteuid()):
+            return candidate
+    return os.geteuid() + 1
+
+
+MAPPED_ROOT_UID = _mapped_root_uid()
 ANCHOR_UIDS = (os.geteuid(), 0, MAPPED_ROOT_UID)
 
 
@@ -86,6 +95,19 @@ def _stat_as_mapped_root(real_stat):
             return os.stat_result(fields)
         return info
     return stat
+
+
+def _fstat_as_uid(uid: int):
+    """Patch os.fstat so the opened handle reports `uid` as its st_uid."""
+    real_fstat = os.fstat
+
+    def foreign_fstat(fd):
+        info = real_fstat(fd)
+        fields = list(info)
+        fields[4] = uid
+        return os.stat_result(fields)
+
+    return mock.patch.object(ac.os, "fstat", side_effect=foreign_fstat)
 
 
 # Load from source, with HOME pointed at a scratch dir before import so no
@@ -194,6 +216,12 @@ class ClaudeHookStatusReader(unittest.TestCase):
 
     def test_a_valid_owner_only_status_file_is_read(self):
         self._write(self.payload)
+        # Control: the same file must be refused without the injected anchor,
+        # or this test would prove nothing where the mapped root uid is the euid.
+        with mock.patch("sys.stderr"):
+            self.assertIsNone(
+                ac.read_claude_hook_status(self.pid),
+                "the default anchor accepted the mapped-root chain")
         status = self._read()
         self.assertIsNotNone(
             status, "the injected mapped-root anchor refused a valid status file")
@@ -205,19 +233,21 @@ class ClaudeHookStatusReader(unittest.TestCase):
         # widen ownership of the leaf: the sandbox cannot chown to an unmapped
         # uid, so ownership is injected at fstat instead.
         self._write(self.payload)
-        real_fstat = ac.os.fstat
-
-        def foreign_fstat(fd):
-            info = real_fstat(fd)
-            fields = list(info)
-            fields[4] = os.geteuid() + 4242
-            return os.stat_result(fields)
-
-        with mock.patch.object(ac.os, "fstat", side_effect=foreign_fstat), \
-             mock.patch("sys.stderr"):
+        with _fstat_as_uid(max(self.anchor) + 4242), mock.patch("sys.stderr"):
             self.assertIsNone(
                 self._read(),
                 "injecting the trust anchor accepted a foreign-owned status file")
+
+    def test_a_root_or_mapped_root_owned_status_file_is_refused_with_the_anchor_injected(self):
+        # A leaf owned by a uid IN the anchor (root, or the mapped root) but not
+        # by us must still be refused: the anchor trusts directories, not leaves.
+        # Otherwise a widened `st_uid not in trusted_uids` check would accept it.
+        self._write(self.payload)
+        anchor_leaf_uid = next(uid for uid in self.anchor if uid != os.geteuid())
+        with _fstat_as_uid(anchor_leaf_uid), mock.patch("sys.stderr"):
+            self.assertIsNone(
+                self._read(),
+                "the anchor accepted a status file owned by one of its trusted uids")
 
     def test_a_symlinked_status_file_is_refused(self):
         real = os.path.join(self.dir, "real.json")

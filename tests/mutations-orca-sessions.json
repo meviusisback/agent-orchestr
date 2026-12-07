@@ -614,5 +614,12 @@
     "find": "            if info.st_uid != own:\n                raise ConfinedFileError(\"not owned by this user\")\n",
     "replace": "            if False:\n                raise ConfinedFileError(\"not owned by this user\")\n",
     "test": "tests.test_audit_hardening.ClaudeHookStatusReader.test_a_foreign_uid_status_file_is_refused_with_the_anchor_injected"
+  },
+  {
+    "name": "claude hook leaf ownership is not the anchor uid set",
+    "file": "agent_ctl.py",
+    "find": "            if info.st_uid != own:\n                raise ConfinedFileError(\"not owned by this user\")\n",
+    "replace": "            if info.st_uid not in trusted_uids:\n                raise ConfinedFileError(\"not owned by this user\")\n",
+    "test": "tests.test_audit_hardening.ClaudeHookStatusReader.test_a_root_or_mapped_root_owned_status_file_is_refused_with_the_anchor_injected"
   }
 ]
