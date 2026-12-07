@@ -5976,7 +5976,6 @@ def _pi_entries_in_dir(
 
 def _pi_session_candidates(
     cwd: str,
-    fallback_any: bool = False,
 ) -> List[Tuple[float, str]]:
     """Pi sessions for one cwd, from the exact encoded directory only."""
     held = _pi_sessions_root_fd()
@@ -5994,22 +5993,6 @@ def _pi_session_candidates(
                 try:
                     entries = _pi_entries_in_dir(
                         dir_fd, os.path.join(rel, cwd_dir), root_real, own, trusted_uids)
-                finally:
-                    os.close(dir_fd)
-        if not entries and fallback_any:
-            try:
-                names = os.listdir(root_fd)
-            except OSError:
-                names = []
-            for name in names:
-                if name in (".", ".."):
-                    continue
-                dir_fd = _orca_open_dir_at(root_fd, name, root_real, own, trusted_uids)
-                if dir_fd is None:
-                    continue
-                try:
-                    entries.extend(_pi_entries_in_dir(
-                        dir_fd, os.path.join(rel, name), root_real, own, trusted_uids))
                 finally:
                     os.close(dir_fd)
     finally:
@@ -6078,12 +6061,11 @@ def _pi_latest_session_for_cwd(
     cwd: str,
     claimed: Optional[Set[str]] = None,
     *,
-    fallback_any: bool = False,
     min_mtime: Optional[float] = None,
 ) -> Optional[str]:
     """Newest unclaimed Pi session for `cwd`, or None."""
     claimed = claimed or set()
-    for mtime, path in _pi_session_candidates(cwd, fallback_any=fallback_any):
+    for mtime, path in _pi_session_candidates(cwd):
         if path in claimed:
             continue
         if min_mtime is not None and mtime < min_mtime:
