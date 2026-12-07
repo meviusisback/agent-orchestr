@@ -600,5 +600,19 @@
     "find": "    if not (stat.S_IMODE(info.st_mode) & trust_mode):\n        return True\n    return bool(info.st_mode & stat.S_ISVTX)\n",
     "replace": "    return not (stat.S_IMODE(info.st_mode) & trust_mode)\n",
     "test": "tests.test_pi_standalone.TestPiSessionSource.test_sticky_tmp_parent_is_trusted_but_plain_writable_is_not"
+  },
+  {
+    "name": "claude hook reader threads the injected trust anchor",
+    "file": "agent_ctl.py",
+    "find": "        text = read_confined_text(\n            \"claude-status\", path,\n            roots=[os.path.realpath(CLAUDE_HOOK_STATUS_DIR)],\n            ancestor_uids=ancestor_uids,\n        )\n",
+    "replace": "        text = read_confined_text(\n            \"claude-status\", path,\n            roots=[os.path.realpath(CLAUDE_HOOK_STATUS_DIR)],\n        )\n",
+    "test": "tests.test_audit_hardening.ClaudeHookStatusReader.test_a_valid_owner_only_status_file_is_read"
+  },
+  {
+    "name": "claude hook anchor never widens leaf ownership",
+    "file": "agent_ctl.py",
+    "find": "            if info.st_uid != own:\n                raise ConfinedFileError(\"not owned by this user\")\n",
+    "replace": "            if False:\n                raise ConfinedFileError(\"not owned by this user\")\n",
+    "test": "tests.test_audit_hardening.ClaudeHookStatusReader.test_a_foreign_uid_status_file_is_refused_with_the_anchor_injected"
   }
 ]
