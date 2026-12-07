@@ -12,6 +12,8 @@ import glob as glob_module
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -60,6 +62,35 @@ def _encoded_dir(root: str, folder: str) -> str:
     return os.path.join(root, f"--home-alberto-{folder}--")
 
 
+def _pi_dir_for(root: str, cwd: str) -> str:
+    """Pi's exact encoded directory for a cwd."""
+    return os.path.join(root, "--" + cwd.strip("/").replace("/", "-") + "--")
+
+
+def _temp_home(case) -> str:
+    """A 0700 home under the real home, so validated_home() can trust it."""
+    home = tempfile.mkdtemp(dir=os.path.expanduser("~"), prefix=".pi-standalone-test-")
+    case.addCleanup(shutil.rmtree, home, True)
+    return home
+
+
+def _model_js_display(agent: str) -> str:
+    """Run Model.js's client fallback, not a Python re-implementation."""
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node is required to evaluate Model.js")
+    model = os.path.join(ROOT, "Model.js")
+    script = (
+        "const fs=require('fs');"
+        "const src=fs.readFileSync(process.argv[1],'utf8');"
+        "const fn=new Function(src+'; return agentDisplayName;')();"
+        "process.stdout.write(fn(process.argv[2]));"
+    )
+    proc = subprocess.run([node, "-e", script, model, agent],
+                          capture_output=True, text=True, check=True)
+    return proc.stdout
+
+
 class TestLabelAgreement(unittest.TestCase):
     """source x tool -> expected agent_type; a diverging path fails here."""
 
@@ -85,6 +116,21 @@ class TestLabelAgreement(unittest.TestCase):
              ac.classify_orca_terminal({"title": preview_title, "preview": "pi > fix login"}), "pi"),
             ("preview_heuristic", "omp",
              ac.classify_orca_terminal({"title": preview_title, "preview": "omp > fix login"}), "omp"),
+            # A preview naming both tools is evidence for neither; the old
+            # ordered scan always returned omp for this.
+            ("preview_ambiguous", "pi+omp",
+             ac.classify_orca_terminal({"title": preview_title,
+                                        "preview": "pi > fix login\nomp > old command"}), None),
+            ("preview_ambiguous", "omp+pi",
+             ac.classify_orca_terminal({"title": preview_title,
+                                        "preview": "omp > old command\npi > fix login"}), None),
+            # Card headline, which the panel prints instead of the chip.
+            ("card_title", "pi", ac.agent_title("pi", "repo"), "Pi session in repo"),
+            ("card_title", "omp", ac.agent_title("omp", "repo"), "OMP session in repo"),
+            # Client-side fallback (Model.js agentDisplayName) used when a card
+            # has no agent_display; it used to collapse pi into OMP too.
+            ("client_fallback", "pi", _model_js_display("pi"), "Pi"),
+            ("client_fallback", "omp", _model_js_display("omp"), "OMP"),
         ]
         for source, tool, actual, expected in rows:
             with self.subTest(source=source, tool=tool, actual=actual):
@@ -100,23 +146,41 @@ class TestLabelAgreement(unittest.TestCase):
         self.assertEqual(ac.agent_display_name("pi"), "Pi")
         self.assertEqual(ac.agent_display_name("omp"), "OMP")
         self.assertEqual(ac.agent_display_name("claude"), "Claude")
+        self.assertEqual(ac.agent_display_name("opencode"), "OpenCode")
+
+    def test_no_title_site_bypasses_the_display_helper(self):
+        with open(os.path.join(ROOT, "agent_ctl.py"), encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertNotIn("agent_type.upper()", source)
+        self.assertNotIn("agent_type.capitalize()", source)
+        with open(os.path.join(ROOT, "Model.js"), encoding="utf-8") as handle:
+            model = handle.read()
+        self.assertNotIn('a === "omp" || a === "pi"', model)
 
 
 class TestPiSessionSource(unittest.TestCase):
     def setUp(self):
+        self.home = _temp_home(self)
+        home_env = mock.patch.dict(os.environ, {"HOME": self.home})
+        home_env.start()
+        self.addCleanup(home_env.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.pi_dir = os.path.join(self.tmp.name, "pi")
+        self.pi_dir = os.path.join(self.home, ".pi", "agent", "sessions")
         self.omp_dir = os.path.join(self.tmp.name, "omp")
         os.makedirs(self.pi_dir)
         os.makedirs(self.omp_dir)
         self.cwd = "/home/alberto/Work"
-        self.pi_session = os.path.join(_encoded_dir(self.pi_dir, "Work"),
+        self.pi_session = os.path.join(_pi_dir_for(self.pi_dir, self.cwd),
                                        "2026-09-03T08-17-13-103Z_01a06657.jsonl")
         self.omp_session = os.path.join(_encoded_dir(self.omp_dir, "Work"),
                                         "2026-09-16T12-06-37-870Z_01a0aa1c.jsonl")
         _write_session(self.pi_session, self.cwd, "modelId", "deepseek-v4.1-flash")
         _write_session(self.omp_session, self.cwd, "model", "opendesign/omp-model")
+        dirs = mock.patch.multiple(
+            ac, PI_SESSIONS_DIR=self.pi_dir, OMP_SESSIONS_DIR=self.omp_dir)
+        dirs.start()
+        self.addCleanup(dirs.stop)
 
     def _patched_dirs(self):
         return mock.patch.multiple(ac, PI_SESSIONS_DIR=self.pi_dir, OMP_SESSIONS_DIR=self.omp_dir)
@@ -132,6 +196,46 @@ class TestPiSessionSource(unittest.TestCase):
              mock.patch.object(ac, "get_process_start_time", return_value=time.time() - 1):
             self.assertEqual(ac.find_session_for_process("pi", 500, self.cwd, set()), self.pi_session)
             self.assertEqual(ac.find_session_for_process("omp", 501, self.cwd, set()), self.omp_session)
+
+    def test_cwd_matches_the_full_encoded_component_not_the_basename(self):
+        cwd_a = "/home/alberto/a/work"
+        cwd_b = "/home/alberto/b/work"
+        path_a = os.path.join(_pi_dir_for(self.pi_dir, cwd_a), "a.jsonl")
+        path_b = os.path.join(_pi_dir_for(self.pi_dir, cwd_b), "b.jsonl")
+        _write_session(path_a, cwd_a, "modelId", "model-a")
+        _write_session(path_b, cwd_b, "modelId", "model-b")
+        with self._patched_dirs():
+            self.assertEqual(ac.find_latest_session_for_cwd("pi", cwd_b), path_b)
+            self.assertEqual(ac.extract_pi_task_from_session(path_b)[2], "model-b")
+
+    def test_symlinked_session_root_is_refused(self):
+        real = os.path.join(self.home, "real-sessions")
+        shutil.rmtree(self.pi_dir)
+        os.makedirs(_pi_dir_for(real, self.cwd))
+        _write_session(os.path.join(_pi_dir_for(real, self.cwd), "s.jsonl"),
+                       self.cwd, "modelId", "shadow-model")
+        os.symlink(real, self.pi_dir)
+        session_path = os.path.join(
+            self.pi_dir, os.path.basename(_pi_dir_for(real, self.cwd)), "s.jsonl")
+        with self._patched_dirs():
+            self.assertIsNone(ac.find_latest_session_for_cwd("pi", self.cwd))
+            self.assertEqual(ac.extract_pi_task_from_session(session_path)[2], None)
+
+    def test_symlinked_or_writable_session_file_is_refused(self):
+        session_dir = _pi_dir_for(self.pi_dir, self.cwd)
+        os.makedirs(session_dir, exist_ok=True)
+        os.unlink(self.pi_session)
+        outside = os.path.join(self.home, "outside.jsonl")
+        _write_session(outside, self.cwd, "modelId", "outside-model")
+        link = os.path.join(session_dir, "link.jsonl")
+        os.symlink(outside, link)
+        writable = os.path.join(session_dir, "writable.jsonl")
+        _write_session(writable, self.cwd, "modelId", "writable-model")
+        os.chmod(writable, 0o666)
+        with self._patched_dirs():
+            self.assertIsNone(ac.find_latest_session_for_cwd("pi", self.cwd))
+            self.assertEqual(ac.extract_pi_task_from_session(link)[2], None)
+            self.assertEqual(ac.extract_pi_task_from_session(writable)[2], None)
 
     def test_orca_pi_terminal_reads_the_pi_session_model(self):
         term = {"handle": "h-pi", "connected": True, "title": "Pi",
@@ -149,7 +253,7 @@ class TestPiSessionSource(unittest.TestCase):
         self.assertNotEqual(rows[0]["model"], OMP_DEFAULT)
 
     def test_pi_reads_modelId_and_has_no_default_model(self):
-        no_model = os.path.join(_encoded_dir(self.pi_dir, "Work"), "no-model.jsonl")
+        no_model = os.path.join(_pi_dir_for(self.pi_dir, self.cwd), "no-model.jsonl")
         _write_session(no_model, self.cwd)
         with mock.patch.object(ac, "get_omp_default_model", return_value=OMP_DEFAULT):
             self.assertEqual(ac.extract_pi_task_from_session(self.pi_session)[2], "deepseek-v4.1-flash")
@@ -164,16 +268,20 @@ class TestStandalonePiCard(unittest.TestCase):
     CWD = "/home/alberto/Work"
 
     def setUp(self):
+        self.home = _temp_home(self)
+        home_env = mock.patch.dict(os.environ, {"HOME": self.home})
+        home_env.start()
+        self.addCleanup(home_env.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.pi_dir = os.path.join(self.tmp.name, "pi")
+        self.pi_dir = os.path.join(self.home, ".pi", "agent", "sessions")
         self.omp_dir = os.path.join(self.tmp.name, "omp")
         os.makedirs(self.pi_dir)
         os.makedirs(self.omp_dir)
 
     def _rows(self, cmd, argv, model_key=None, model="", pi_session=True, omp_session=False):
         cwd = self.CWD
-        pi_path = os.path.join(_encoded_dir(self.pi_dir, "Work"), "pi.jsonl")
+        pi_path = os.path.join(_pi_dir_for(self.pi_dir, cwd), "pi.jsonl")
         omp_path = os.path.join(_encoded_dir(self.omp_dir, "Work"), "omp.jsonl")
         if pi_session:
             _write_session(pi_path, cwd, model_key, model)
@@ -215,6 +323,12 @@ class TestStandalonePiCard(unittest.TestCase):
         self.assertEqual(card["model"], "deepseek-v4.1-flash")
         self.assertNotEqual(card["model"], OMP_DEFAULT)
         self.assertTrue(card["session_path"].startswith(self.pi_dir), card["session_path"])
+
+    def test_pi_headline_uses_the_pi_label(self):
+        rows = self._rows(MISE_PI, [MISE_PI], pi_session=False)
+        card = next(r for r in rows if r["pid"] == 500)
+        self.assertEqual(card["agent_display"], "Pi")
+        self.assertEqual(card["title"], "Pi session in Work")
 
     def test_pi_without_a_session_model_shows_no_model(self):
         rows = self._rows(MISE_PI, [MISE_PI], pi_session=True)

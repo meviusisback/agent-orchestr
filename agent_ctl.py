@@ -1523,6 +1523,22 @@ def clean_model_name(model_str: Optional[str]) -> str:
             m = "/".join(parts[1:])
     return m
 
+_AGENT_DISPLAY_NAMES = {
+    "omp": "OMP",
+    "pi": "Pi",
+    "opencode": "OpenCode",
+    "agy": "Agy",
+    "claude": "Claude",
+    "codex": "Codex",
+    "grok": "Grok",
+    "hermes": "Hermes",
+    "herdr": "Herdr",
+    "cursor": "Cursor",
+    "cline": "Cline",
+    "gemini": "Gemini",
+}
+
+
 def agent_display_name(agent_type: Optional[str]) -> str:
     """Display label for one agent type.
 
@@ -1530,10 +1546,24 @@ def agent_display_name(agent_type: Optional[str]) -> str:
     capitalisation (`pi` -> `Pi`, not `PI`). Keeping this in one place stops a
     new label path from re-inventing the OMP special case.
     """
-    value = str(agent_type or "").strip()
+    value = str(agent_type or "").strip().lower()
     if not value:
         return ""
-    return "OMP" if value == "omp" else value.capitalize()
+    return _AGENT_DISPLAY_NAMES.get(value) or value.capitalize()
+
+
+def agent_title(agent_type: Optional[str], repo_name: str = "", *,
+                parenthetical: bool = False, in_orca: bool = False) -> str:
+    """Headline shown on a card. Uses the same label as the chip and detail."""
+    label = agent_display_name(agent_type) or str(agent_type or "")
+    if in_orca:
+        return f"{label} in Orca"
+    repo = str(repo_name or "")
+    if repo and repo not in ("tmp", "~"):
+        return f"{label} session in {repo}"
+    if parenthetical:
+        return f"{label} session ({repo or '~'})"
+    return f"{label} session"
 
 
 def get_omp_default_model() -> str:
@@ -2973,15 +3003,13 @@ def read_claude_hook_status(pid: int) -> Optional[Dict[str, str]]:
 
 
 def _agent_sessions_dir(agent_type: str) -> Optional[str]:
-    """Root of the JSONL session tree owned by one agent type.
+    """Root of the OMP JSONL session tree.
 
-    `pi` and `omp` keep separate roots; returning one tool's root for the other
-    is how a pi card used to read (and label itself with) an OMP session.
+    Pi has its own root and a stricter descriptor-based reader (`_pi_*`); it
+    must never fall through this raw-path helper.
     """
     if agent_type == "omp":
         return OMP_SESSIONS_DIR
-    if agent_type == "pi":
-        return PI_SESSIONS_DIR
     return None
 
 
@@ -2990,11 +3018,11 @@ def _session_candidates_for_cwd(
     cwd: str,
     fallback_any: bool = False,
 ) -> List[str]:
-    """JSONL sessions in one agent's root whose encoded folder names this cwd.
+    """OMP JSONL sessions whose folder name mentions this cwd's last component.
 
-    Both roots encode a cwd by replacing separators with `-` and wrapping the
-    result in `--` (`/home/alberto/Work` -> `--home-alberto-Work--`), so the
-    final path component is the stable match, exactly as the OMP reader did.
+    OMP names a session directory with the slash-to-dash cwd (`-tmp`,
+    `-home-alberto-Work`). The final path component remains the historical
+    match here; Pi uses its exact `--home-alberto-Work--` component instead.
     Newest first.
     """
     try:
@@ -3033,6 +3061,11 @@ def find_session_for_process(agent_type: str, pid: int, cwd: str, claimed_sessio
             if p_start > 0 and mtime >= (p_start - 5.0):
                 return session_dir
         return None
+
+    if agent_type == "pi":
+        # Pi keeps its own root and must be read through held descriptors, not
+        # a raw path that can be swapped for a symlink or another tool's JSONL.
+        return _pi_session_for_process(pid, cwd, claimed_sessions)
 
     if agent_type == "omp":
         # 1. Check PTS terminal session mapping in ~/.omp/agent/terminal-sessions/pts-<N>
@@ -3109,6 +3142,11 @@ def find_latest_session_for_cwd(agent_type: str, cwd: str, claimed_sessions: Opt
         except Exception:
             pass
         return None
+    if agent_type == "pi":
+        # Exact encoded cwd only: a session for another directory is a wrong
+        # card, not a fallback. The old basename glob let a/work and b/work
+        # compete on mtime.
+        return _pi_latest_session_for_cwd(cwd, claimed)
     sessions_dir = _agent_sessions_dir(agent_type)
     if sessions_dir and os.path.exists(sessions_dir):
         for m in _session_candidates_for_cwd(sessions_dir, cwd, fallback_any=True):
@@ -3176,17 +3214,29 @@ def is_system_wrapper(text: str) -> bool:
 def _extract_jsonl_session_task(
     session_path: str,
     default_model: str,
+    *,
+    open_reader: Optional[Callable[[], Any]] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
     """
     Parse one OMP-shaped session .jsonl file.
 
     OMP and Pi share the transcript layout (session/model_change/message), but
     they do not share a model fallback: OMP has a configured default, Pi has
-    none, and a Pi card must never inherit the OMP default.
+    none, and a Pi card must never inherit the OMP default. Pi supplies
+    `open_reader`, which re-holds the root and file descriptors, so the file
+    read is the file validated rather than a path reopened by name.
     Returns (latest_user_prompt, detail_text, model_name, status_override, has_question).
     """
-    if not session_path or not os.path.exists(session_path):
+    if not session_path:
         return None, None, None, None, False
+    if open_reader is None and not os.path.exists(session_path):
+        return None, None, None, None, False
+
+    def _open_reader():
+        if open_reader is not None:
+            return open_reader()
+        return open(session_path, "r", encoding="utf-8", errors="replace")
+
     try:
         latest_user_prompt = None
         model_name = None
@@ -3195,8 +3245,8 @@ def _extract_jsonl_session_task(
         pending_ask_question = None
         session_exited = False
 
-        file_size = os.path.getsize(session_path)
-        with open(session_path, "r", encoding="utf-8", errors="replace") as f:
+        with _open_reader() as f:
+            file_size = os.fstat(f.fileno()).st_size
             tail_bytes = 65536  # Bounded 64KB tail read
             if file_size > tail_bytes:
                 f.seek(file_size - tail_bytes)
@@ -3289,7 +3339,7 @@ def _extract_jsonl_session_task(
         # If user prompt or model was earlier than the tail seek, quickly read from head with bounded lines
         if (not latest_user_prompt or not model_name) and file_size > 65536:
             try:
-                with open(session_path, "r", encoding="utf-8", errors="replace") as f:
+                with _open_reader() as f:
                     for _ in range(25):
                         line = f.readline(4096)
                         if not line:
@@ -3357,8 +3407,9 @@ def extract_omp_task_from_session(
 def extract_pi_task_from_session(
     session_path: str,
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
-    """Pi session enrichment. No model fallback: an unrecorded model is empty."""
-    return _extract_jsonl_session_task(session_path, "")
+    """Pi session enrichment through held descriptors; no model fallback."""
+    return _extract_jsonl_session_task(
+        session_path, "", open_reader=lambda: _pi_open_session_reader(session_path))
 
 
 def get_all_hermes_dbs(hermes_home: Optional[str] = None, hermes_profile: Optional[str] = None) -> List[Tuple[str, str]]:
@@ -4040,6 +4091,17 @@ def classify_orca_terminal(term: Dict[str, Any]) -> Optional[str]:
     if not preview_lower:
         return None
 
+    preview_names = [
+        _ORCA_AGENT_ALIASES.get(name)
+        for name in _ORCA_PREVIEW_AGENT_NAMES
+        if _contains_word(preview_lower, name)
+    ]
+    # A preview can hold output from more than one CLI (an earlier command, a
+    # printed file). Naming two different agents is not evidence for either:
+    # refuse instead of letting list order decide (`omp` used to beat `pi`).
+    if len(preview_names) > 1:
+        return None
+
     hinted = _agent_from_model_token(match.group("model"))
 
     # 1) The title names a model: require the preview to corroborate that the
@@ -4049,11 +4111,10 @@ def classify_orca_terminal(term: Dict[str, Any]) -> Optional[str]:
         if _preview_confirms_agent(preview_lower, hinted, model_token):
             return hinted
 
-    # 2) No usable hint (or it failed corroboration): trust a literal agent
-    #    name in the preview over the title's guesswork.
-    for name in _ORCA_PREVIEW_AGENT_NAMES:
-        if _contains_word(preview_lower, name):
-            return _ORCA_AGENT_ALIASES.get(name)
+    # 2) No usable hint (or it failed corroboration): trust a single literal
+    #    agent name in the preview over the title's guesswork.
+    if preview_names:
+        return preview_names[0]
 
     return None
 
@@ -5126,9 +5187,10 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
             title_candidates = [
                 user_goal,
                 clean_title(str(term.get("title") or "")),
-                f"{agent_type.capitalize()} in {repo_name}" if repo_name else "",
+                f"{agent_display_name(agent_type)} in {repo_name}" if repo_name else "",
             ]
-            effective_title = next((t for t in title_candidates if t), f"{agent_type.upper()} in Orca")
+            effective_title = next((t for t in title_candidates if t),
+                                   agent_title(agent_type, in_orca=True))
 
             # Status: live session inference wins, then recency of output.
             # A terminal that produced output within the last 30s while we
@@ -5823,6 +5885,230 @@ def _orca_open_file_at(
         return None
 
 
+def _pi_session_dir_name(cwd: str) -> Optional[str]:
+    """Directory component Pi uses for one cwd (`/home/alberto/Work`).
+
+    Pi wraps the slash-to-dash encoded path in `--`: `--home-alberto-Work--`.
+    Matching that full component, rather than the final path component, keeps
+    `~/a/work` and `~/b/work` from sharing a session.
+    """
+    value = str(cwd or "")
+    if not value:
+        return None
+    normal = os.path.normpath(value)
+    if normal == "/":
+        return "--"
+    if not normal or normal == ".":
+        return None
+    return "--" + normal.strip("/").replace("/", "-") + "--"
+
+
+def _pi_sessions_root_fd(sessions_dir: Optional[str] = None) -> Optional[Tuple[int, str, str]]:
+    """Open and HOLD Pi's session root through its validated home chain.
+
+    Returns ``(root_fd, home_real, sessions_rel)`` or None. Every component
+    below the validated home is opened O_DIRECTORY|O_NOFOLLOW through its
+    parent, so a symlinked root or ancestor is refused rather than followed.
+    """
+    own = os.getuid()
+    trusted_uids: Sequence[int] = (own, 0)
+    home = validated_home(own, trusted_uids)
+    if not home:
+        return None
+    root_real = os.path.realpath(home)
+    raw = sessions_dir if sessions_dir is not None else PI_SESSIONS_DIR
+    if not raw or not os.path.isabs(raw):
+        return None
+    if ".." in raw.split(os.sep):
+        return None
+    candidate = os.path.normpath(raw)
+    rel = os.path.relpath(candidate, root_real)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return None
+    parts = [] if rel == "." else [part for part in rel.split(os.sep) if part]
+    fd = _orca_open_dir(root_real, root_real, own, trusted_uids)
+    if fd is None:
+        return None
+    for part in parts:
+        child = _orca_open_dir_at(fd, part, root_real, own, trusted_uids)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if child is None:
+            return None
+        fd = child
+    return fd, root_real, rel
+
+
+def _pi_entries_in_dir(
+    dir_fd: int,
+    rel_dir: str,
+    root_real: str,
+    own: int,
+    trusted_uids: Sequence[int],
+) -> List[Tuple[float, str]]:
+    """Valid `.jsonl` files in one held Pi session directory, newest first."""
+    entries: List[Tuple[float, str]] = []
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return entries
+    for name in names:
+        if not name.endswith(".jsonl") or os.sep in name or name in (".", ".."):
+            continue
+        fd = _orca_open_file_at(dir_fd, name, root_real, own, trusted_uids)
+        if fd is None:
+            continue
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            continue
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        entries.append((info.st_mtime, os.path.join(root_real, rel_dir, name)))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return entries
+
+
+def _pi_session_candidates(
+    cwd: str,
+    fallback_any: bool = False,
+) -> List[Tuple[float, str]]:
+    """Pi sessions for one cwd, from the exact encoded directory only."""
+    held = _pi_sessions_root_fd()
+    if held is None:
+        return []
+    root_fd, root_real, rel = held
+    own = os.getuid()
+    trusted_uids: Sequence[int] = (own, 0)
+    entries: List[Tuple[float, str]] = []
+    try:
+        cwd_dir = _pi_session_dir_name(cwd)
+        if cwd_dir:
+            dir_fd = _orca_open_dir_at(root_fd, cwd_dir, root_real, own, trusted_uids)
+            if dir_fd is not None:
+                try:
+                    entries = _pi_entries_in_dir(
+                        dir_fd, os.path.join(rel, cwd_dir), root_real, own, trusted_uids)
+                finally:
+                    os.close(dir_fd)
+        if not entries and fallback_any:
+            try:
+                names = os.listdir(root_fd)
+            except OSError:
+                names = []
+            for name in names:
+                if name in (".", ".."):
+                    continue
+                dir_fd = _orca_open_dir_at(root_fd, name, root_real, own, trusted_uids)
+                if dir_fd is None:
+                    continue
+                try:
+                    entries.extend(_pi_entries_in_dir(
+                        dir_fd, os.path.join(rel, name), root_real, own, trusted_uids))
+                finally:
+                    os.close(dir_fd)
+    finally:
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return entries
+
+
+def _pi_session_file_fd(session_path: str) -> Optional[int]:
+    """Open one Pi session file through held root/directory descriptors."""
+    held = _pi_sessions_root_fd()
+    if held is None:
+        return None
+    root_fd, root_real, rel = held
+    own = os.getuid()
+    trusted_uids: Sequence[int] = (own, 0)
+    base = os.path.join(root_real, rel)
+    try:
+        relative = os.path.relpath(os.path.abspath(session_path), base)
+    except (TypeError, ValueError):
+        os.close(root_fd)
+        return None
+    if relative == ".." or relative.startswith(".." + os.sep) or relative == ".":
+        os.close(root_fd)
+        return None
+    parts = [part for part in relative.split(os.sep) if part]
+    if not parts:
+        os.close(root_fd)
+        return None
+    cur: Optional[int] = root_fd
+    try:
+        for part in parts[:-1]:
+            child = _orca_open_dir_at(cur, part, root_real, own, trusted_uids)
+            if cur != root_fd:
+                os.close(cur)
+                cur = None
+            if child is None:
+                return None
+            cur = child
+        return _orca_open_file_at(cur, parts[-1], root_real, own, trusted_uids)
+    finally:
+        if cur is not None:
+            try:
+                os.close(cur)
+            except OSError:
+                pass
+        if cur != root_fd:
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
+
+
+def _pi_open_session_reader(session_path: str):
+    """Text reader on the validated Pi descriptor; refuses a swapped path."""
+    fd = _pi_session_file_fd(session_path)
+    if fd is None:
+        raise OSError("pi session refused")
+    return os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+
+
+def _pi_latest_session_for_cwd(
+    cwd: str,
+    claimed: Optional[Set[str]] = None,
+    *,
+    fallback_any: bool = False,
+    min_mtime: Optional[float] = None,
+) -> Optional[str]:
+    """Newest unclaimed Pi session for `cwd`, or None."""
+    claimed = claimed or set()
+    for mtime, path in _pi_session_candidates(cwd, fallback_any=fallback_any):
+        if path in claimed:
+            continue
+        if min_mtime is not None and mtime < min_mtime:
+            continue
+        return path
+    return None
+
+
+def _pi_session_for_process(pid: int, cwd: str, claimed_sessions: Set[str]) -> Optional[str]:
+    """Pi session owned by one process: its open descriptor, else its cwd."""
+    open_session = get_process_open_session(pid)
+    if open_session and open_session not in claimed_sessions:
+        fd = _pi_session_file_fd(open_session)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return open_session
+    p_start = get_process_start_time(pid)
+    if p_start <= 0:
+        return None
+    return _pi_latest_session_for_cwd(cwd, claimed_sessions, min_mtime=p_start - 5.0)
+
+
 def _orca_hold_db_dir(
     db_path: Optional[str],
     trust_root: Optional[str],
@@ -5950,23 +6236,11 @@ def normalize_orca_provider(provider: Any) -> Tuple[str, str]:
     # `pi` is its own provider in Orca's records. Do NOT collapse it into
     # `omp`: the two are separate tools, and an owner-reported roster showed
     # 19 live `pi` sessions wearing the OMP label next to 12 older real `omp`
-    # sessions. The terminal-title heuristic aliases are separate and unchanged.
-    displays = {
-        "omp": "OMP",
-        "pi": "Pi",
-        "opencode": "OpenCode",
-        "agy": "Agy",
-        "claude": "Claude",
-        "codex": "Codex",
-        "grok": "Grok",
-        "hermes": "Hermes",
-        "cursor": "Cursor",
-        "cline": "Cline",
-    }
+    # sessions. The display vocabulary lives in agent_display_name() so a
+    # provider record, a terminal title and a card cannot drift apart.
     if not raw:
         return "unknown", "Unknown"
-    display = displays.get(raw) or (raw[:1].upper() + raw[1:])
-    return raw, redact_secrets(display)[:40]
+    return raw, redact_secrets(agent_display_name(raw))[:40]
 
 
 def _orca_name_present(parent_fd: int, name: str) -> bool:
@@ -7127,8 +7401,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                             "agent": agent_type,
                             "agent_display": agent_display_name(agent_type),
                             "status": "working" if info.get("state") in ("R", "D") else "idle",
-                            "title": (f"{agent_type.upper()} session in {repo_name}"
-                                      if repo_name else f"{agent_type.upper()} session"),
+                            "title": agent_title(agent_type, repo_name),
                             "detail": "Orca native session",
                             "cwd": clean_cwd,
                             "repo": repo_name,
@@ -7235,9 +7508,9 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                 if user_goal:
                     effective_title = user_goal
                 elif repo_name and repo_name not in ("tmp", "~"):
-                    effective_title = f"{agent_type.upper()} session in {repo_name}"
+                    effective_title = agent_title(agent_type, repo_name)
                 else:
-                    effective_title = f"{agent_type.upper()} session ({repo_name or '~'})"
+                    effective_title = agent_title(agent_type, repo_name, parenthetical=True)
 
                 detail_display = detail_text or clean_cwd
                 effective_status = status_override or ("working" if info.get("state") in ("R", "D") else "idle")
@@ -7566,7 +7839,7 @@ def fetch_all_agents() -> Dict[str, Any]:
             elif repo_name and repo_name not in ("tmp", "~"):
                 effective_title = f"Working in {repo_name}"
             else:
-                effective_title = f"{agent_type.upper()} session"
+                effective_title = agent_title(agent_type)
             # Hermes screen evidence outranks stale detector state; Herdr's agent_status remains fallback.
             if agent_type == "hermes" and screen_status:
                 status_override = screen_status
@@ -7727,7 +8000,7 @@ def fetch_all_agents() -> Dict[str, Any]:
                 elif repo_name and repo_name not in ("tmp", "~"):
                     effective_title = f"Working in {repo_name}"
                 else:
-                    effective_title = f"{agent_type.upper()} session"
+                    effective_title = agent_title(agent_type)
 
                 origin = "herdr_desktop" if is_hermes_desktop else "herdr"
                 origin_label = "Herdr (Desktop)" if is_hermes_desktop else "Herdr"

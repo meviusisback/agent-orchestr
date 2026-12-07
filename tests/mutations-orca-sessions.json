@@ -408,7 +408,7 @@
   {
     "name": "Orca terminal pi title stays distinct from omp",
     "file": "agent_ctl.py",
-    "find": "    \"pi\": \"pi\",\n",
+    "find": "    # Orca's terminal-title detection names Pi separately; keep it distinct from\n    # OMP so a `pi` terminal and a `pi` DB record cannot disagree in the roster.\n    \"pi\": \"pi\",\n",
     "replace": "    \"pi\": \"omp\",\n",
     "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_pi_terminal_card_is_pi_not_omp"
   },
@@ -443,8 +443,8 @@
   {
     "name": "pi sessions are read from the pi root",
     "file": "agent_ctl.py",
-    "find": "    if agent_type == \"pi\":\n        return PI_SESSIONS_DIR\n    return None\n",
-    "replace": "    if agent_type == \"pi\":\n        return OMP_SESSIONS_DIR\n    return None\n",
+    "find": "    raw = sessions_dir if sessions_dir is not None else PI_SESSIONS_DIR\n",
+    "replace": "    raw = sessions_dir if sessions_dir is not None else OMP_SESSIONS_DIR\n",
     "test": "tests.test_pi_standalone.TestPiSessionSource.test_latest_session_is_read_from_the_tool_own_root"
   },
   {
@@ -457,8 +457,8 @@
   {
     "name": "pi never inherits the omp default model",
     "file": "agent_ctl.py",
-    "find": "    return _extract_jsonl_session_task(session_path, \"\")\n",
-    "replace": "    return _extract_jsonl_session_task(session_path, get_omp_default_model())\n",
+    "find": "        session_path, \"\", open_reader=lambda: _pi_open_session_reader(session_path))\n",
+    "replace": "        session_path, get_omp_default_model(), open_reader=lambda: _pi_open_session_reader(session_path))\n",
     "test": "tests.test_pi_standalone.TestPiSessionSource.test_pi_reads_modelId_and_has_no_default_model"
   },
   {
@@ -478,8 +478,8 @@
   {
     "name": "display rule only uppercases omp",
     "file": "agent_ctl.py",
-    "find": "    return \"OMP\" if value == \"omp\" else value.capitalize()\n",
-    "replace": "    return value.upper()\n",
+    "find": "    return _AGENT_DISPLAY_NAMES.get(value) or value.capitalize()\n",
+    "replace": "    return \"OMP\" if value in (\"omp\", \"pi\") else value.capitalize()\n",
     "test": "tests.test_pi_standalone.TestLabelAgreement.test_display_rule_only_uppercases_omp"
   },
   {
@@ -488,5 +488,47 @@
     "find": "HERDR_CORE_AGENT_NAMES = {\n    \"omp\": \"omp\",\n    \"pi\": \"pi\",\n",
     "replace": "HERDR_CORE_AGENT_NAMES = {\n    \"omp\": \"omp\",\n    \"pi\": \"omp\",\n",
     "test": "tests.test_pi_standalone.TestLabelAgreement.test_herdr_core_roster_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "client Model.js fallback keeps pi distinct",
+    "file": "Model.js",
+    "find": "  if (a === \"pi\") return \"Pi\"\n",
+    "replace": "  if (a === \"pi\") return \"OMP\"\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "card headline uses the display helper",
+    "file": "agent_ctl.py",
+    "find": "        return f\"{label} session in {repo}\"\n",
+    "replace": "        return f\"{agent_type.upper()} session in {repo}\"\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "two agent names in the preview refuse to guess",
+    "file": "agent_ctl.py",
+    "find": "    if len(preview_names) > 1:\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "pi cwd matches the full encoded component",
+    "file": "agent_ctl.py",
+    "find": "    return \"--\" + normal.strip(\"/\").replace(\"/\", \"-\") + \"--\"\n",
+    "replace": "    return \"-\" + os.path.basename(normal) + \"-\"\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_cwd_matches_the_full_encoded_component_not_the_basename"
+  },
+  {
+    "name": "pi session files are opened through the validated descriptor",
+    "file": "agent_ctl.py",
+    "find": "def _pi_open_session_reader(session_path: str):\n    \"\"\"Text reader on the validated Pi descriptor; refuses a swapped path.\"\"\"\n    fd = _pi_session_file_fd(session_path)\n    if fd is None:\n        raise OSError(\"pi session refused\")\n    return os.fdopen(fd, \"r\", encoding=\"utf-8\", errors=\"replace\")\n",
+    "replace": "def _pi_open_session_reader(session_path: str):\n    \"\"\"Text reader on the validated Pi descriptor; refuses a swapped path.\"\"\"\n    return open(session_path, \"r\", encoding=\"utf-8\", errors=\"replace\")\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_symlinked_or_writable_session_file_is_refused"
+  },
+  {
+    "name": "pi session root is not resolved through a symlink",
+    "file": "agent_ctl.py",
+    "find": "    candidate = os.path.normpath(raw)\n    rel = os.path.relpath(candidate, root_real)\n",
+    "replace": "    candidate = os.path.realpath(raw)\n    rel = os.path.relpath(candidate, root_real)\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_symlinked_session_root_is_refused"
   }
 ]
