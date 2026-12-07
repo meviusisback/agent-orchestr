@@ -3088,10 +3088,14 @@ def find_session_for_process(agent_type: str, pid: int, cwd: str, claimed_sessio
         except Exception:
             pass
 
-    # 2. Direct open file descriptor
+    # 2. Direct open file descriptor. When this tool owns a session root, the
+    #    fd's realpath must live inside it: a process can hold another tool's
+    #    transcript open, and parsing it here would steal that card.
     open_s = get_process_open_session(pid)
     if open_s and open_s not in claimed_sessions:
-        return open_s
+        sessions_root = _agent_sessions_dir(agent_type)
+        if not sessions_root or _within(os.path.realpath(open_s), sessions_root):
+            return open_s
 
     # 3. If no open session, check if there is an unclaimed session modified around/after process started
     p_start = get_process_start_time(pid)
@@ -3213,7 +3217,7 @@ def is_system_wrapper(text: str) -> bool:
 
 def _extract_jsonl_session_task(
     session_path: str,
-    default_model: str,
+    default_model: Optional[Callable[[], str]] = None,
     *,
     open_reader: Optional[Callable[[], Any]] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
@@ -3222,9 +3226,10 @@ def _extract_jsonl_session_task(
 
     OMP and Pi share the transcript layout (session/model_change/message), but
     they do not share a model fallback: OMP has a configured default, Pi has
-    none, and a Pi card must never inherit the OMP default. Pi supplies
-    `open_reader`, which re-holds the root and file descriptors, so the file
-    read is the file validated rather than a path reopened by name.
+    none, and a Pi card must never inherit the OMP default. `default_model` is
+    a callable so OMP's config is only read when the session has no model.
+    Pi supplies `open_reader`, which re-holds the root and file descriptors,
+    so the file read is the file validated rather than a path reopened by name.
     Returns (latest_user_prompt, detail_text, model_name, status_override, has_question).
     """
     if not session_path:
@@ -3391,7 +3396,10 @@ def _extract_jsonl_session_task(
                 status_override = "waiting"
             else:
                 status_override = "completed"
-        eff_model = clean_model_name(model_name) if model_name else default_model
+        if model_name:
+            eff_model = redact_secrets(clean_model_name(model_name))
+        else:
+            eff_model = redact_secrets(default_model()) if default_model else ""
         return latest_user_prompt, detail, eff_model, status_override, has_question
     except Exception:
         return None, None, None, None, False
@@ -3400,8 +3408,8 @@ def _extract_jsonl_session_task(
 def extract_omp_task_from_session(
     session_path: str,
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
-    """OMP session enrichment, including its configured default model."""
-    return _extract_jsonl_session_task(session_path, get_omp_default_model())
+    """OMP session enrichment, including its lazily-read configured default."""
+    return _extract_jsonl_session_task(session_path, get_omp_default_model)
 
 
 def extract_pi_task_from_session(
@@ -3409,7 +3417,7 @@ def extract_pi_task_from_session(
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
     """Pi session enrichment through held descriptors; no model fallback."""
     return _extract_jsonl_session_task(
-        session_path, "", open_reader=lambda: _pi_open_session_reader(session_path))
+        session_path, open_reader=lambda: _pi_open_session_reader(session_path))
 
 
 def get_all_hermes_dbs(hermes_home: Optional[str] = None, hermes_profile: Optional[str] = None) -> List[Tuple[str, str]]:

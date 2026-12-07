@@ -145,7 +145,7 @@ function originSummaryText(agents) {
 
 function agentDisplayName(agent) {
   var a = String(agent || "").toLowerCase()
-  // Pi is its own card label; only the brand icon is shared with OMP.
+  // Pi is its own card label and must never inherit the OMP label.
   if (a === "omp") return "OMP"
   if (a === "pi") return "Pi"
   if (a === "herdr") return "Herdr"
@@ -159,8 +159,8 @@ function agentDisplayName(agent) {
 
 function agentIconPath(agent) {
   var a = String(agent || "").toLowerCase()
-  // Pi shares the OMP mark by design; the Pi label distinguishes the card.
-  if (a === "pi") return "assets/icons/omp.svg"
+  // Pi has its own mark; no card may render Pi with the OMP logo.
+  if (a === "pi") return "assets/icons/pi.svg"
   var known = ["omp", "hermes", "herdr", "claude", "codex", "opencode", "grok"]
   if (known.indexOf(a) >= 0) {
     return "assets/icons/" + a + ".svg"

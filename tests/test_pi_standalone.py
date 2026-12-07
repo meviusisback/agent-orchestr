@@ -74,8 +74,8 @@ def _temp_home(case) -> str:
     return home
 
 
-def _model_js_display(agent: str) -> str:
-    """Run Model.js's client fallback, not a Python re-implementation."""
+def _model_js_call(function: str, agent: str) -> str:
+    """Run one Model.js client function, not a Python re-implementation."""
     node = shutil.which("node")
     if not node:
         raise unittest.SkipTest("node is required to evaluate Model.js")
@@ -83,12 +83,20 @@ def _model_js_display(agent: str) -> str:
     script = (
         "const fs=require('fs');"
         "const src=fs.readFileSync(process.argv[1],'utf8');"
-        "const fn=new Function(src+'; return agentDisplayName;')();"
-        "process.stdout.write(fn(process.argv[2]));"
+        "const fn=new Function(src+'; return '+process.argv[2]+';')();"
+        "process.stdout.write(fn(process.argv[3]));"
     )
-    proc = subprocess.run([node, "-e", script, model, agent],
+    proc = subprocess.run([node, "-e", script, model, function, agent],
                           capture_output=True, text=True, check=True)
     return proc.stdout
+
+
+def _model_js_display(agent: str) -> str:
+    return _model_js_call("agentDisplayName", agent)
+
+
+def _model_js_icon(agent: str) -> str:
+    return _model_js_call("agentIconPath", agent)
 
 
 class TestLabelAgreement(unittest.TestCase):
@@ -97,9 +105,11 @@ class TestLabelAgreement(unittest.TestCase):
     def test_every_label_source_keeps_pi_and_omp_distinct(self):
         preview_title = "fix login · deepseek-v4.1-flash"
         rows = [
-            # DB provider (normalize_orca_provider)
+            # DB provider (normalize_orca_provider), key and display
             ("db_provider", "pi", ac.normalize_orca_provider("pi")[0], "pi"),
             ("db_provider", "omp", ac.normalize_orca_provider("omp")[0], "omp"),
+            ("db_provider_display", "pi", ac.normalize_orca_provider("pi")[1], "Pi"),
+            ("db_provider_display", "omp", ac.normalize_orca_provider("omp")[1], "OMP"),
             # Orca terminal title (_ORCA_AGENT_ALIASES / classify_orca_terminal)
             ("orca_title", "pi", ac.classify_orca_terminal({"title": "Pi"}), "pi"),
             ("orca_title", "omp", ac.classify_orca_terminal({"title": "OMP"}), "omp"),
@@ -131,10 +141,22 @@ class TestLabelAgreement(unittest.TestCase):
             # has no agent_display; it used to collapse pi into OMP too.
             ("client_fallback", "pi", _model_js_display("pi"), "Pi"),
             ("client_fallback", "omp", _model_js_display("omp"), "OMP"),
+            # No Pi card may render with the OMP mark.
+            ("client_icon", "pi", _model_js_icon("pi"), "assets/icons/pi.svg"),
+            ("client_icon", "omp", _model_js_icon("omp"), "assets/icons/omp.svg"),
         ]
         for source, tool, actual, expected in rows:
             with self.subTest(source=source, tool=tool, actual=actual):
                 self.assertEqual(actual, expected)
+
+    def test_model_js_client_assertions(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required to run the Model.js assertions")
+        proc = subprocess.run(
+            [node, os.path.join(ROOT, "tests", "model_client_test.js")],
+            capture_output=True, text=True, check=True)
+        self.assertIn("labels and icons agree", proc.stdout)
 
     def test_herdr_core_roster_keeps_pi_and_omp_distinct(self):
         # herdr-core names the foreground program; collapsing pi into omp here
@@ -236,6 +258,55 @@ class TestPiSessionSource(unittest.TestCase):
             self.assertIsNone(ac.find_latest_session_for_cwd("pi", self.cwd))
             self.assertEqual(ac.extract_pi_task_from_session(link)[2], None)
             self.assertEqual(ac.extract_pi_task_from_session(writable)[2], None)
+
+    def test_a_pi_process_holding_an_omp_fd_does_not_borrow_it(self):
+        def cross_tool_fd(pid):
+            return self.omp_session if int(pid) == 500 else self.pi_session
+
+        with self._patched_dirs(), \
+             mock.patch.object(ac, "get_process_open_session", side_effect=cross_tool_fd), \
+             mock.patch.object(ac, "get_process_start_time", return_value=time.time() - 1):
+            # The OMP fd is outside the Pi root, so it is refused and the Pi
+            # session for this cwd wins instead of the OMP transcript.
+            self.assertEqual(ac.find_session_for_process("pi", 500, self.cwd, set()),
+                             self.pi_session)
+            # Symmetric direction: an OMP process holding a Pi fd must not take it.
+            self.assertEqual(ac.find_session_for_process("omp", 501, self.cwd, set()),
+                             self.omp_session)
+        with self._patched_dirs(), \
+             mock.patch.object(ac, "get_process_open_session", return_value=self.omp_session), \
+             mock.patch.object(ac, "get_process_start_time", return_value=0):
+            # No Pi session to fall back to: refuse rather than take the OMP fd.
+            self.assertIsNone(ac.find_session_for_process("pi", 500, self.cwd, set()))
+
+    def test_secret_shaped_model_ids_are_redacted(self):
+        secret_session = os.path.join(_pi_dir_for(self.pi_dir, self.cwd), "secret.jsonl")
+        _write_session(secret_session, self.cwd, "modelId", "sk-live-abcdefghijklmnop")
+        model = ac.extract_pi_task_from_session(secret_session)[2]
+        self.assertIn("REDACTED", model)
+        self.assertNotIn("abcdefghijklmnop", model)
+
+    def test_omp_default_is_only_read_when_its_session_has_no_model(self):
+        with mock.patch.object(ac, "get_omp_default_model",
+                               side_effect=AssertionError("eager default read")):
+            self.assertEqual(ac.extract_omp_task_from_session(self.pi_session)[2],
+                             "deepseek-v4.1-flash")
+            no_model = os.path.join(_pi_dir_for(self.pi_dir, self.cwd), "no-model.jsonl")
+            _write_session(no_model, self.cwd)
+            with mock.patch.object(ac, "get_omp_default_model", return_value=OMP_DEFAULT):
+                self.assertEqual(ac.extract_omp_task_from_session(no_model)[2], OMP_DEFAULT)
+
+    def test_fifo_session_leaf_does_not_block_or_classify(self):
+        session_dir = _pi_dir_for(self.pi_dir, self.cwd)
+        os.makedirs(session_dir, exist_ok=True)
+        os.unlink(self.pi_session)
+        fifo = os.path.join(session_dir, "fifo.jsonl")
+        os.mkfifo(fifo)
+        started = time.monotonic()
+        with self._patched_dirs():
+            self.assertIsNone(ac.find_latest_session_for_cwd("pi", self.cwd))
+            self.assertEqual(ac.extract_pi_task_from_session(fifo)[2], None)
+        self.assertLess(time.monotonic() - started, 1.0)
 
     def test_orca_pi_terminal_reads_the_pi_session_model(self):
         term = {"handle": "h-pi", "connected": True, "title": "Pi",

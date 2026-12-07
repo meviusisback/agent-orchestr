@@ -457,8 +457,8 @@
   {
     "name": "pi never inherits the omp default model",
     "file": "agent_ctl.py",
-    "find": "        session_path, \"\", open_reader=lambda: _pi_open_session_reader(session_path))\n",
-    "replace": "        session_path, get_omp_default_model(), open_reader=lambda: _pi_open_session_reader(session_path))\n",
+    "find": "    return _extract_jsonl_session_task(\n        session_path, open_reader=lambda: _pi_open_session_reader(session_path))\n",
+    "replace": "    return _extract_jsonl_session_task(\n        session_path, get_omp_default_model, open_reader=lambda: _pi_open_session_reader(session_path))\n",
     "test": "tests.test_pi_standalone.TestPiSessionSource.test_pi_reads_modelId_and_has_no_default_model"
   },
   {
@@ -530,5 +530,47 @@
     "find": "    candidate = os.path.normpath(raw)\n    rel = os.path.relpath(candidate, root_real)\n",
     "replace": "    candidate = os.path.realpath(raw)\n    rel = os.path.relpath(candidate, root_real)\n",
     "test": "tests.test_pi_standalone.TestPiSessionSource.test_symlinked_session_root_is_refused"
+  },
+  {
+    "name": "pi has its own icon",
+    "file": "Model.js",
+    "find": "  if (a === \"pi\") return \"assets/icons/pi.svg\"\n",
+    "replace": "  if (a === \"pi\") return \"assets/icons/omp.svg\"\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "model ids are redacted in the shared parser",
+    "file": "agent_ctl.py",
+    "find": "            eff_model = redact_secrets(clean_model_name(model_name))\n",
+    "replace": "            eff_model = clean_model_name(model_name)\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_secret_shaped_model_ids_are_redacted"
+  },
+  {
+    "name": "omp default model is read lazily",
+    "file": "agent_ctl.py",
+    "find": "    return _extract_jsonl_session_task(session_path, get_omp_default_model)\n",
+    "replace": "    return _extract_jsonl_session_task(session_path, get_omp_default_model())\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_omp_default_is_only_read_when_its_session_has_no_model"
+  },
+  {
+    "name": "pi ignores an out-of-root transcript fd",
+    "file": "agent_ctl.py",
+    "find": "    open_session = get_process_open_session(pid)\n    if open_session and open_session not in claimed_sessions:\n        fd = _pi_session_file_fd(open_session)\n        if fd is not None:\n            try:\n                os.close(fd)\n            except OSError:\n                pass\n            return open_session\n",
+    "replace": "    open_session = get_process_open_session(pid)\n    if open_session and open_session not in claimed_sessions:\n        return open_session\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_a_pi_process_holding_an_omp_fd_does_not_borrow_it"
+  },
+  {
+    "name": "provider display keeps pi distinct",
+    "file": "agent_ctl.py",
+    "find": "    return raw, redact_secrets(agent_display_name(raw))[:40]\n",
+    "replace": "    return raw, redact_secrets(\"OMP\" if raw in (\"pi\", \"omp\") else agent_display_name(raw))[:40]\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "open transcript fds must stay inside the tool root",
+    "file": "agent_ctl.py",
+    "find": "        sessions_root = _agent_sessions_dir(agent_type)\n        if not sessions_root or _within(os.path.realpath(open_s), sessions_root):\n            return open_s\n",
+    "replace": "        sessions_root = _agent_sessions_dir(agent_type)\n        if True:\n            return open_s\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_a_pi_process_holding_an_omp_fd_does_not_borrow_it"
   }
 ]
