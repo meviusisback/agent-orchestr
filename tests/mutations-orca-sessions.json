@@ -408,7 +408,7 @@
   {
     "name": "Orca terminal pi title stays distinct from omp",
     "file": "agent_ctl.py",
-    "find": "    \"pi\": \"pi\",\n",
+    "find": "    # Orca's terminal-title detection names Pi separately; keep it distinct from\n    # OMP so a `pi` terminal and a `pi` DB record cannot disagree in the roster.\n    \"pi\": \"pi\",\n",
     "replace": "    \"pi\": \"omp\",\n",
     "test": "tests.test_orca_sessions.TestOrcaMergeAndAncestorGuard.test_pi_terminal_card_is_pi_not_omp"
   },
@@ -432,5 +432,173 @@
     "find": "    t = re.sub(r\"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]{0,262144}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----\", \"[PRIVATE KEY REDACTED]\", t)\n",
     "replace": "    t = re.sub(r\"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]{0,262144}?-----END [A-Z0-9 ]*PRIVATE KEY-----\", \"[PRIVATE KEY REDACTED]\", t)\n",
     "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "standalone pi argv0 is pi, not omp",
+    "file": "agent_ctl.py",
+    "find": "    if first == \"pi\":\n        return \"pi\"\n    if first == \"agy\":\n",
+    "replace": "    if first == \"pi\":\n        return \"omp\"\n    if first == \"agy\":\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "pi sessions are read from the pi root",
+    "file": "agent_ctl.py",
+    "find": "    raw = sessions_dir if sessions_dir is not None else PI_SESSIONS_DIR\n",
+    "replace": "    raw = sessions_dir if sessions_dir is not None else OMP_SESSIONS_DIR\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_latest_session_is_read_from_the_tool_own_root"
+  },
+  {
+    "name": "pi model comes from the top-level modelId",
+    "file": "agent_ctl.py",
+    "find": "                    elif entry.get(\"type\") == \"model_change\" and entry.get(\"modelId\"):\n                        # Pi records the model as a top-level `modelId`.\n                        model_name = entry[\"modelId\"]\n",
+    "replace": "                    elif False:\n                        # Pi records the model as a top-level `modelId`.\n                        model_name = entry[\"modelId\"]\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_pi_reads_modelId_and_has_no_default_model"
+  },
+  {
+    "name": "pi never inherits the omp default model",
+    "file": "agent_ctl.py",
+    "find": "    return _extract_jsonl_session_task(\n        session_path,\n        open_reader=lambda: _pi_open_session_reader(\n            session_path, ancestor_uids=ancestor_uids))\n",
+    "replace": "    return _extract_jsonl_session_task(\n        session_path,\n        get_omp_default_model,\n        open_reader=lambda: _pi_open_session_reader(\n            session_path, ancestor_uids=ancestor_uids))\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_pi_reads_modelId_and_has_no_default_model"
+  },
+  {
+    "name": "standalone pi enriches from its own extractor",
+    "file": "agent_ctl.py",
+    "find": "                        # Pi owns its session's model. There is no Pi default,\n                        # and the OMP default must never leak onto this card.\n                        if os.path.exists(session_path):\n                            user_goal, detail_text, model_name, status_override, has_question = extract_pi_task_from_session(session_path)\n",
+    "replace": "                        # Pi owns its session's model. There is no Pi default,\n                        # and the OMP default must never leak onto this card.\n                        if os.path.exists(session_path):\n                            user_goal, detail_text, model_name, status_override, has_question = extract_omp_task_from_session(session_path)\n",
+    "test": "tests.test_pi_standalone.TestStandalonePiCard.test_pi_without_a_session_model_shows_no_model"
+  },
+  {
+    "name": "orca pi terminal enriches from the pi extractor",
+    "file": "agent_ctl.py",
+    "find": "                elif agent_type == \"pi\" and os.path.exists(session_path):\n                    user_goal, detail_text, model_name, status_override, has_question = extract_pi_task_from_session(session_path)\n",
+    "replace": "                elif agent_type == \"omp\" and os.path.exists(session_path):\n                    user_goal, detail_text, model_name, status_override, has_question = extract_pi_task_from_session(session_path)\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_orca_pi_terminal_reads_the_pi_session_model"
+  },
+  {
+    "name": "display rule only uppercases omp",
+    "file": "agent_ctl.py",
+    "find": "    return _AGENT_DISPLAY_NAMES.get(value) or value.capitalize()\n",
+    "replace": "    return \"OMP\" if value in (\"omp\", \"pi\") else value.capitalize()\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_display_rule_only_uppercases_omp"
+  },
+  {
+    "name": "herdr-core pi stays pi",
+    "file": "agent_ctl.py",
+    "find": "HERDR_CORE_AGENT_NAMES = {\n    \"omp\": \"omp\",\n    \"pi\": \"pi\",\n",
+    "replace": "HERDR_CORE_AGENT_NAMES = {\n    \"omp\": \"omp\",\n    \"pi\": \"omp\",\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_herdr_core_roster_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "client Model.js fallback keeps pi distinct",
+    "file": "Model.js",
+    "find": "  if (a === \"pi\") return \"Pi\"\n",
+    "replace": "  if (a === \"pi\") return \"OMP\"\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "card headline uses the display helper",
+    "file": "agent_ctl.py",
+    "find": "        return f\"{label} session in {repo}\"\n",
+    "replace": "        return f\"{agent_type.upper()} session in {repo}\"\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "two agent names in the preview refuse to guess",
+    "file": "agent_ctl.py",
+    "find": "    if len(preview_names) > 1:\n        return None\n",
+    "replace": "    if False:\n        return None\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "pi cwd matches the full encoded component",
+    "file": "agent_ctl.py",
+    "find": "    return \"--\" + normal.strip(\"/\").replace(\"/\", \"-\") + \"--\"\n",
+    "replace": "    return \"-\" + os.path.basename(normal) + \"-\"\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_cwd_matches_the_full_encoded_component_not_the_basename"
+  },
+  {
+    "name": "pi session files are opened through the validated descriptor",
+    "file": "agent_ctl.py",
+    "find": "def _pi_open_session_reader(\n    session_path: str,\n    ancestor_uids: Optional[Sequence[int]] = None,\n):\n    \"\"\"Text reader on the validated Pi descriptor; refuses a swapped path.\"\"\"\n    fd = _pi_session_file_fd(session_path, ancestor_uids=ancestor_uids)\n    if fd is None:\n        raise OSError(\"pi session refused\")\n    return os.fdopen(fd, \"r\", encoding=\"utf-8\", errors=\"replace\")\n",
+    "replace": "def _pi_open_session_reader(\n    session_path: str,\n    ancestor_uids: Optional[Sequence[int]] = None,\n):\n    \"\"\"Text reader on the validated Pi descriptor; refuses a swapped path.\"\"\"\n    return open(session_path, \"r\", encoding=\"utf-8\", errors=\"replace\")\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_symlinked_or_writable_session_file_is_refused"
+  },
+  {
+    "name": "pi session root is not resolved through a symlink",
+    "file": "agent_ctl.py",
+    "find": "    candidate = os.path.normpath(raw)\n    rel = os.path.relpath(candidate, root_real)\n",
+    "replace": "    candidate = os.path.realpath(raw)\n    rel = os.path.relpath(candidate, root_real)\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_symlinked_session_root_is_refused"
+  },
+  {
+    "name": "pi has its own icon",
+    "file": "Model.js",
+    "find": "  if (a === \"pi\") return \"assets/icons/pi.svg\"\n",
+    "replace": "  if (a === \"pi\") return \"assets/icons/omp.svg\"\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "model ids are redacted in the shared parser",
+    "file": "agent_ctl.py",
+    "find": "            eff_model = redact_secrets(clean_model_name(model_name))\n",
+    "replace": "            eff_model = clean_model_name(model_name)\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_secret_shaped_model_ids_are_redacted"
+  },
+  {
+    "name": "omp default model is read lazily",
+    "file": "agent_ctl.py",
+    "find": "    return _extract_jsonl_session_task(session_path, get_omp_default_model)\n",
+    "replace": "    return _extract_jsonl_session_task(session_path, get_omp_default_model())\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_omp_default_is_only_read_when_its_session_has_no_model"
+  },
+  {
+    "name": "pi ignores an out-of-root transcript fd",
+    "file": "agent_ctl.py",
+    "find": "    open_session = get_process_open_session(pid)\n    if open_session and open_session not in claimed_sessions:\n        fd = _pi_session_file_fd(open_session, ancestor_uids=ancestor_uids)\n        if fd is not None:\n            try:\n                os.close(fd)\n            except OSError:\n                pass\n            return open_session\n",
+    "replace": "    open_session = get_process_open_session(pid)\n    if open_session and open_session not in claimed_sessions:\n        return open_session\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_a_pi_process_holding_an_omp_fd_does_not_borrow_it"
+  },
+  {
+    "name": "provider display keeps pi distinct",
+    "file": "agent_ctl.py",
+    "find": "    return raw, redact_secrets(agent_display_name(raw))[:40]\n",
+    "replace": "    return raw, redact_secrets(\"OMP\" if raw in (\"pi\", \"omp\") else agent_display_name(raw))[:40]\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "open transcript fds must stay inside the tool root",
+    "file": "agent_ctl.py",
+    "find": "        sessions_root = _agent_sessions_dir(agent_type)\n        if not sessions_root or _within(os.path.realpath(open_s), sessions_root):\n            return open_s\n",
+    "replace": "        sessions_root = _agent_sessions_dir(agent_type)\n        if True:\n            return open_s\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_a_pi_process_holding_an_omp_fd_does_not_borrow_it"
+  },
+  {
+    "name": "omp candidates skip symlinks before stat",
+    "file": "agent_ctl.py",
+    "find": "                if os.path.islink(m) or not _within(os.path.realpath(m), root_real):\n                    continue\n",
+    "replace": "                if False:\n                    continue\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_omp_candidate_glob_does_not_stat_symlink_targets"
+  },
+  {
+    "name": "pi listing opens session leaves with O_NOFOLLOW",
+    "file": "agent_ctl.py",
+    "find": "        fd = _orca_open_file_at(dir_fd, name, root_real, own, trusted_uids)\n        if fd is None:\n            continue\n",
+    "replace": "        fd = os.open(os.path.join(root_real, rel_dir, name), os.O_RDONLY)\n        if fd is None:\n            continue\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_symlinked_pi_session_is_not_stat_ed_or_listed"
+  },
+  {
+    "name": "pi reader threads the injected ancestor uid anchor",
+    "file": "agent_ctl.py",
+    "find": "    trusted_uids = _pi_trusted_uids(ancestor_uids)\n    home = validated_home(own, trusted_uids)\n",
+    "replace": "    trusted_uids = _pi_trusted_uids(ancestor_uids)\n    home = validated_home(own, (own, 0))\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_mapped_root_uid_anchor_threads_through_the_pi_reader"
+  },
+  {
+    "name": "sticky parent remains a safe home ancestor",
+    "file": "agent_ctl.py",
+    "find": "    if not (stat.S_IMODE(info.st_mode) & trust_mode):\n        return True\n    return bool(info.st_mode & stat.S_ISVTX)\n",
+    "replace": "    return not (stat.S_IMODE(info.st_mode) & trust_mode)\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_sticky_tmp_parent_is_trusted_but_plain_writable_is_not"
   }
 ]

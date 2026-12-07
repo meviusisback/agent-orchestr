@@ -39,6 +39,10 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 
 HERDR_SOCK_PATH = os.path.expanduser(os.environ.get("HERDR_SOCKET_PATH", "~/.config/herdr/herdr.sock"))
 OMP_SESSIONS_DIR = os.path.expanduser("~/.omp/agent/sessions")
+# Pi is a separate tool and writes its own JSONL session root. Same directory
+# encoding as OMP (`--home-alberto-Work--` for `/home/alberto/Work`), but a pi
+# session must never be read through the OMP path or vice versa.
+PI_SESSIONS_DIR = os.path.expanduser("~/.pi/agent/sessions")
 HERMES_STATE_DB = os.path.expanduser("~/.hermes/state.db")
 HERMES_CONNECTIONS_PATH = os.path.expanduser("~/.config/Hermes/connections.json")
 HERDR_MACHINE_TIMEOUT = 0.75
@@ -127,7 +131,13 @@ class _SwappedFile(Exception):
 
 
 def _trusted_dir(path: str, ancestor_uids: Sequence[int], trust_mode: int = HERMES_CONFINE_MODE) -> bool:
-    """True when `path` is an existing directory, ours-or-root owned, not group/other writable."""
+    """True when `path` is ours-or-root owned and not group/other writable.
+
+    A sticky directory is the same safe-parent exception the CLI and journal
+    trust walks already use: /tmp is world-writable, but another user cannot
+    rename or replace an entry this uid owns there. That is what lets a
+    TMPDIR-backed `$HOME` be validated without weakening a non-sticky parent.
+    """
     try:
         info = os.stat(path)
     except OSError:
@@ -136,7 +146,9 @@ def _trusted_dir(path: str, ancestor_uids: Sequence[int], trust_mode: int = HERM
         return False
     if info.st_uid not in ancestor_uids:
         return False
-    return not (stat.S_IMODE(info.st_mode) & trust_mode)
+    if not (stat.S_IMODE(info.st_mode) & trust_mode):
+        return True
+    return bool(info.st_mode & stat.S_ISVTX)
 
 
 def _chain_trusted(path: str, ancestor_uids: Sequence[int], trust_root: str) -> bool:
@@ -1519,6 +1531,49 @@ def clean_model_name(model_str: Optional[str]) -> str:
             m = "/".join(parts[1:])
     return m
 
+_AGENT_DISPLAY_NAMES = {
+    "omp": "OMP",
+    "pi": "Pi",
+    "opencode": "OpenCode",
+    "agy": "Agy",
+    "claude": "Claude",
+    "codex": "Codex",
+    "grok": "Grok",
+    "hermes": "Hermes",
+    "herdr": "Herdr",
+    "cursor": "Cursor",
+    "cline": "Cline",
+    "gemini": "Gemini",
+}
+
+
+def agent_display_name(agent_type: Optional[str]) -> str:
+    """Display label for one agent type.
+
+    OMP is the only all-caps acronym; every other tool uses its normal
+    capitalisation (`pi` -> `Pi`, not `PI`). Keeping this in one place stops a
+    new label path from re-inventing the OMP special case.
+    """
+    value = str(agent_type or "").strip().lower()
+    if not value:
+        return ""
+    return _AGENT_DISPLAY_NAMES.get(value) or value.capitalize()
+
+
+def agent_title(agent_type: Optional[str], repo_name: str = "", *,
+                parenthetical: bool = False, in_orca: bool = False) -> str:
+    """Headline shown on a card. Uses the same label as the chip and detail."""
+    label = agent_display_name(agent_type) or str(agent_type or "")
+    if in_orca:
+        return f"{label} in Orca"
+    repo = str(repo_name or "")
+    if repo and repo not in ("tmp", "~"):
+        return f"{label} session in {repo}"
+    if parenthetical:
+        return f"{label} session ({repo or '~'})"
+    return f"{label} session"
+
+
 def get_omp_default_model() -> str:
     """Extract default configured model for OMP from config.yml or fallback."""
     cfg_path = os.path.expanduser("~/.omp/agent/config.yml")
@@ -1617,7 +1672,7 @@ def split_herdr_core_target(target_id: str) -> Tuple[Optional[str], str]:
 # closed vocabulary (an unknown name is a shell or a tool, not an agent).
 HERDR_CORE_AGENT_NAMES = {
     "omp": "omp",
-    "pi": "omp",
+    "pi": "pi",
     "hermes": "hermes",
     "grok": "grok",
     "agy": "agy",
@@ -2955,7 +3010,55 @@ def read_claude_hook_status(pid: int) -> Optional[Dict[str, str]]:
     }
 
 
-def find_session_for_process(agent_type: str, pid: int, cwd: str, claimed_sessions: Set[str], argv: Optional[List[str]] = None) -> Optional[str]:
+def _agent_sessions_dir(agent_type: str) -> Optional[str]:
+    """Root of the OMP JSONL session tree.
+
+    Pi has its own root and a stricter descriptor-based reader (`_pi_*`); it
+    must never fall through this raw-path helper.
+    """
+    if agent_type == "omp":
+        return OMP_SESSIONS_DIR
+    return None
+
+
+def _session_candidates_for_cwd(
+    sessions_dir: str,
+    cwd: str,
+    fallback_any: bool = False,
+) -> List[str]:
+    """OMP JSONL sessions whose folder name mentions this cwd's last component.
+
+    OMP names a session directory with the slash-to-dash cwd (`-tmp`,
+    `-home-alberto-Work`). The final path component remains the historical
+    match here; Pi uses its exact `--home-alberto-Work--` component instead.
+    Newest first.
+    """
+    try:
+        folder_part = os.path.basename(cwd.rstrip("/")) if cwd else ""
+        if folder_part and folder_part not in ("tmp", "~"):
+            matches = glob.glob(os.path.join(sessions_dir, f"*{glob.escape(folder_part)}*", "*.jsonl"))
+        else:
+            matches = glob.glob(os.path.join(sessions_dir, "*-tmp*", "*.jsonl"))
+        if not matches and fallback_any:
+            matches = glob.glob(os.path.join(sessions_dir, "*", "*.jsonl"))
+        root_real = os.path.realpath(sessions_dir)
+        safe: List[str] = []
+        for m in matches:
+            try:
+                # Never follow a symlink candidate, and never inspect a path
+                # whose target resolves outside this tool's session root.
+                if os.path.islink(m) or not _within(os.path.realpath(m), root_real):
+                    continue
+            except OSError:
+                continue
+            safe.append(m)
+        safe.sort(key=os.path.getmtime, reverse=True)
+        return safe
+    except Exception:
+        return []
+
+
+def find_session_for_process(agent_type: str, pid: int, cwd: str, claimed_sessions: Set[str], argv: Optional[List[str]] = None, ancestor_uids: Optional[Sequence[int]] = None) -> Optional[str]:
     """Find active or recent session file strictly belonging to this specific process."""
     if agent_type == "grok":
         # 1. The live roster is authoritative: it is keyed by the session's own
@@ -2978,6 +3081,12 @@ def find_session_for_process(agent_type: str, pid: int, cwd: str, claimed_sessio
                 return session_dir
         return None
 
+    if agent_type == "pi":
+        # Pi keeps its own root and must be read through held descriptors, not
+        # a raw path that can be swapped for a symlink or another tool's JSONL.
+        return _pi_session_for_process(
+            pid, cwd, claimed_sessions, ancestor_uids=ancestor_uids)
+
     if agent_type == "omp":
         # 1. Check PTS terminal session mapping in ~/.omp/agent/terminal-sessions/pts-<N>
         try:
@@ -2999,26 +3108,24 @@ def find_session_for_process(agent_type: str, pid: int, cwd: str, claimed_sessio
         except Exception:
             pass
 
-    # 2. Direct open file descriptor
+    # 2. Direct open file descriptor. When this tool owns a session root, the
+    #    fd's realpath must live inside it: a process can hold another tool's
+    #    transcript open, and parsing it here would steal that card.
     open_s = get_process_open_session(pid)
     if open_s and open_s not in claimed_sessions:
-        return open_s
+        sessions_root = _agent_sessions_dir(agent_type)
+        if not sessions_root or _within(os.path.realpath(open_s), sessions_root):
+            return open_s
 
     # 3. If no open session, check if there is an unclaimed session modified around/after process started
     p_start = get_process_start_time(pid)
-    if agent_type == "omp" and os.path.exists(OMP_SESSIONS_DIR):
-        folder_part = os.path.basename(cwd.rstrip("/")) if cwd else ""
-        if folder_part and folder_part not in ("tmp", "~"):
-            matches = glob.glob(os.path.join(OMP_SESSIONS_DIR, f"*{glob.escape(folder_part)}*", "*.jsonl"))
-        else:
-            matches = glob.glob(os.path.join(OMP_SESSIONS_DIR, "*-tmp*", "*.jsonl"))
-        if matches:
-            matches.sort(key=os.path.getmtime, reverse=True)
-            for m in matches:
-                if m not in claimed_sessions:
-                    mtime = os.path.getmtime(m)
-                    if p_start > 0 and mtime >= (p_start - 5.0):
-                        return m
+    sessions_dir = _agent_sessions_dir(agent_type)
+    if sessions_dir and os.path.exists(sessions_dir):
+        for m in _session_candidates_for_cwd(sessions_dir, cwd):
+            if m not in claimed_sessions:
+                mtime = os.path.getmtime(m)
+                if p_start > 0 and mtime >= (p_start - 5.0):
+                    return m
     return None
 
 
@@ -3048,7 +3155,7 @@ def match_hypr_client_for_terminal(ancestor_pids: List[int], cwd: str, agent_typ
     return candidates[0]
 
 
-def find_latest_session_for_cwd(agent_type: str, cwd: str, claimed_sessions: Optional[Set[str]] = None) -> Optional[str]:
+def find_latest_session_for_cwd(agent_type: str, cwd: str, claimed_sessions: Optional[Set[str]] = None, ancestor_uids: Optional[Sequence[int]] = None) -> Optional[str]:
     """Find the most recent session file matching a working directory that is not already claimed."""
     claimed = claimed_sessions or set()
     if agent_type == "grok":
@@ -3059,22 +3166,16 @@ def find_latest_session_for_cwd(agent_type: str, cwd: str, claimed_sessions: Opt
         except Exception:
             pass
         return None
-    if agent_type == "omp" and os.path.exists(OMP_SESSIONS_DIR):
-        try:
-            folder_part = os.path.basename(cwd.rstrip("/")) if cwd else ""
-            if folder_part and folder_part not in ("tmp", "~"):
-                matches = glob.glob(os.path.join(OMP_SESSIONS_DIR, f"*{glob.escape(folder_part)}*", "*.jsonl"))
-            else:
-                matches = glob.glob(os.path.join(OMP_SESSIONS_DIR, "*-tmp*", "*.jsonl"))
-            if not matches:
-                matches = glob.glob(os.path.join(OMP_SESSIONS_DIR, "*", "*.jsonl"))
-            if matches:
-                matches.sort(key=os.path.getmtime, reverse=True)
-                for m in matches:
-                    if m not in claimed:
-                        return m
-        except Exception:
-            pass
+    if agent_type == "pi":
+        # Exact encoded cwd only: a session for another directory is a wrong
+        # card, not a fallback. The old basename glob let a/work and b/work
+        # compete on mtime.
+        return _pi_latest_session_for_cwd(cwd, claimed, ancestor_uids=ancestor_uids)
+    sessions_dir = _agent_sessions_dir(agent_type)
+    if sessions_dir and os.path.exists(sessions_dir):
+        for m in _session_candidates_for_cwd(sessions_dir, cwd, fallback_any=True):
+            if m not in claimed:
+                return m
     return None
 
 
@@ -3134,15 +3235,33 @@ def is_system_wrapper(text: str) -> bool:
     return False
 
 
-def extract_omp_task_from_session(
+def _extract_jsonl_session_task(
     session_path: str,
+    default_model: Optional[Callable[[], str]] = None,
+    *,
+    open_reader: Optional[Callable[[], Any]] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
     """
-    Extract latest user prompt, latest activity/detail, model name, status override, and has_question flag from an OMP session .jsonl file.
+    Parse one OMP-shaped session .jsonl file.
+
+    OMP and Pi share the transcript layout (session/model_change/message), but
+    they do not share a model fallback: OMP has a configured default, Pi has
+    none, and a Pi card must never inherit the OMP default. `default_model` is
+    a callable so OMP's config is only read when the session has no model.
+    Pi supplies `open_reader`, which re-holds the root and file descriptors,
+    so the file read is the file validated rather than a path reopened by name.
     Returns (latest_user_prompt, detail_text, model_name, status_override, has_question).
     """
-    if not session_path or not os.path.exists(session_path):
+    if not session_path:
         return None, None, None, None, False
+    if open_reader is None and not os.path.exists(session_path):
+        return None, None, None, None, False
+
+    def _open_reader():
+        if open_reader is not None:
+            return open_reader()
+        return open(session_path, "r", encoding="utf-8", errors="replace")
+
     try:
         latest_user_prompt = None
         model_name = None
@@ -3151,8 +3270,8 @@ def extract_omp_task_from_session(
         pending_ask_question = None
         session_exited = False
 
-        file_size = os.path.getsize(session_path)
-        with open(session_path, "r", encoding="utf-8", errors="replace") as f:
+        with _open_reader() as f:
+            file_size = os.fstat(f.fileno()).st_size
             tail_bytes = 65536  # Bounded 64KB tail read
             if file_size > tail_bytes:
                 f.seek(file_size - tail_bytes)
@@ -3173,6 +3292,9 @@ def extract_omp_task_from_session(
 
                     if entry.get("type") == "model_change" and entry.get("model"):
                         model_name = entry["model"]
+                    elif entry.get("type") == "model_change" and entry.get("modelId"):
+                        # Pi records the model as a top-level `modelId`.
+                        model_name = entry["modelId"]
                     elif "model" in entry and entry["model"]:
                         model_name = entry["model"]
                     elif "data" in entry and isinstance(entry["data"], dict):
@@ -3242,7 +3364,7 @@ def extract_omp_task_from_session(
         # If user prompt or model was earlier than the tail seek, quickly read from head with bounded lines
         if (not latest_user_prompt or not model_name) and file_size > 65536:
             try:
-                with open(session_path, "r", encoding="utf-8", errors="replace") as f:
+                with _open_reader() as f:
                     for _ in range(25):
                         line = f.readline(4096)
                         if not line:
@@ -3252,6 +3374,8 @@ def extract_omp_task_from_session(
                             if not model_name:
                                 if entry.get("type") == "model_change" and entry.get("model"):
                                     model_name = entry["model"]
+                                elif entry.get("type") == "model_change" and entry.get("modelId"):
+                                    model_name = entry["modelId"]
                                 elif "model" in entry and entry["model"]:
                                     model_name = entry["model"]
                             if not latest_user_prompt and entry.get("type") == "message":
@@ -3292,10 +3416,31 @@ def extract_omp_task_from_session(
                 status_override = "waiting"
             else:
                 status_override = "completed"
-        eff_model = clean_model_name(model_name) if model_name else get_omp_default_model()
+        if model_name:
+            eff_model = redact_secrets(clean_model_name(model_name))
+        else:
+            eff_model = redact_secrets(default_model()) if default_model else ""
         return latest_user_prompt, detail, eff_model, status_override, has_question
     except Exception:
         return None, None, None, None, False
+
+
+def extract_omp_task_from_session(
+    session_path: str,
+) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
+    """OMP session enrichment, including its lazily-read configured default."""
+    return _extract_jsonl_session_task(session_path, get_omp_default_model)
+
+
+def extract_pi_task_from_session(
+    session_path: str,
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
+    """Pi session enrichment through held descriptors; no model fallback."""
+    return _extract_jsonl_session_task(
+        session_path,
+        open_reader=lambda: _pi_open_session_reader(
+            session_path, ancestor_uids=ancestor_uids))
 
 
 def get_all_hermes_dbs(hermes_home: Optional[str] = None, hermes_profile: Optional[str] = None) -> List[Tuple[str, str]]:
@@ -3977,6 +4122,17 @@ def classify_orca_terminal(term: Dict[str, Any]) -> Optional[str]:
     if not preview_lower:
         return None
 
+    preview_names = [
+        _ORCA_AGENT_ALIASES.get(name)
+        for name in _ORCA_PREVIEW_AGENT_NAMES
+        if _contains_word(preview_lower, name)
+    ]
+    # A preview can hold output from more than one CLI (an earlier command, a
+    # printed file). Naming two different agents is not evidence for either:
+    # refuse instead of letting list order decide (`omp` used to beat `pi`).
+    if len(preview_names) > 1:
+        return None
+
     hinted = _agent_from_model_token(match.group("model"))
 
     # 1) The title names a model: require the preview to corroborate that the
@@ -3986,11 +4142,10 @@ def classify_orca_terminal(term: Dict[str, Any]) -> Optional[str]:
         if _preview_confirms_agent(preview_lower, hinted, model_token):
             return hinted
 
-    # 2) No usable hint (or it failed corroboration): trust a literal agent
-    #    name in the preview over the title's guesswork.
-    for name in _ORCA_PREVIEW_AGENT_NAMES:
-        if _contains_word(preview_lower, name):
-            return _ORCA_AGENT_ALIASES.get(name)
+    # 2) No usable hint (or it failed corroboration): trust a single literal
+    #    agent name in the preview over the title's guesswork.
+    if preview_names:
+        return preview_names[0]
 
     return None
 
@@ -5046,6 +5201,8 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
                 claimed_sessions.add(session_path)
                 if agent_type == "omp" and os.path.exists(session_path):
                     user_goal, detail_text, model_name, status_override, has_question = extract_omp_task_from_session(session_path)
+                elif agent_type == "pi" and os.path.exists(session_path):
+                    user_goal, detail_text, model_name, status_override, has_question = extract_pi_task_from_session(session_path)
                 elif agent_type == "grok":
                     user_goal, detail_text, model_name, status_override, has_question = extract_grok_task_from_session(session_path)
                 elif agent_type == "hermes":
@@ -5061,9 +5218,10 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
             title_candidates = [
                 user_goal,
                 clean_title(str(term.get("title") or "")),
-                f"{agent_type.capitalize()} in {repo_name}" if repo_name else "",
+                f"{agent_display_name(agent_type)} in {repo_name}" if repo_name else "",
             ]
-            effective_title = next((t for t in title_candidates if t), f"{agent_type.upper()} in Orca")
+            effective_title = next((t for t in title_candidates if t),
+                                   agent_title(agent_type, in_orca=True))
 
             # Status: live session inference wins, then recency of output.
             # A terminal that produced output within the last 30s while we
@@ -5085,7 +5243,7 @@ def scan_orca_agents(claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
                 "origin": "orca",
                 "origin_label": "Orca Terminal",
                 "agent": agent_type,
-                "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
+                "agent_display": agent_display_name(agent_type),
                 "status": effective_status,
                 "title": effective_title,
                 "detail": detail_display,
@@ -5758,6 +5916,238 @@ def _orca_open_file_at(
         return None
 
 
+def _pi_session_dir_name(cwd: str) -> Optional[str]:
+    """Directory component Pi uses for one cwd (`/home/alberto/Work`).
+
+    Pi wraps the slash-to-dash encoded path in `--`: `--home-alberto-Work--`.
+    Matching that full component, rather than the final path component, keeps
+    `~/a/work` and `~/b/work` from sharing a session.
+    """
+    value = str(cwd or "")
+    if not value:
+        return None
+    normal = os.path.normpath(value)
+    if normal == "/":
+        return "--"
+    if not normal or normal == ".":
+        return None
+    return "--" + normal.strip("/").replace("/", "-") + "--"
+
+
+def _pi_trusted_uids(ancestor_uids: Optional[Sequence[int]]) -> Tuple[int, ...]:
+    """Owners accepted by the Pi trust walk, or the injected sandbox anchor."""
+    return ((os.geteuid(), 0)
+            if ancestor_uids is None else tuple(ancestor_uids))
+
+
+def _pi_sessions_root_fd(
+    sessions_dir: Optional[str] = None,
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Optional[Tuple[int, str, str]]:
+    """Open and HOLD Pi's session root through its validated home chain.
+
+    Returns ``(root_fd, home_real, sessions_rel)`` or None. Every component
+    below the validated home is opened O_DIRECTORY|O_NOFOLLOW through its
+    parent, so a symlinked root or ancestor is refused rather than followed.
+    `ancestor_uids` is the injectable trust anchor (same contract as the Orca
+    CLI): a bwrap user namespace maps root to another uid, and a caller that
+    knows the sandbox shape can pass that uid instead of weakening the guard.
+    """
+    own = os.getuid()
+    trusted_uids = _pi_trusted_uids(ancestor_uids)
+    home = validated_home(own, trusted_uids)
+    if not home:
+        return None
+    root_real = os.path.realpath(home)
+    raw = sessions_dir if sessions_dir is not None else PI_SESSIONS_DIR
+    if not raw or not os.path.isabs(raw):
+        return None
+    if ".." in raw.split(os.sep):
+        return None
+    candidate = os.path.normpath(raw)
+    rel = os.path.relpath(candidate, root_real)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return None
+    parts = [] if rel == "." else [part for part in rel.split(os.sep) if part]
+    fd = _orca_open_dir(root_real, root_real, own, trusted_uids)
+    if fd is None:
+        return None
+    for part in parts:
+        child = _orca_open_dir_at(fd, part, root_real, own, trusted_uids)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if child is None:
+            return None
+        fd = child
+    return fd, root_real, rel
+
+
+def _pi_entries_in_dir(
+    dir_fd: int,
+    rel_dir: str,
+    root_real: str,
+    own: int,
+    trusted_uids: Sequence[int],
+) -> List[Tuple[float, str]]:
+    """Valid `.jsonl` files in one held Pi session directory, newest first."""
+    entries: List[Tuple[float, str]] = []
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return entries
+    for name in names:
+        if not name.endswith(".jsonl") or os.sep in name or name in (".", ".."):
+            continue
+        fd = _orca_open_file_at(dir_fd, name, root_real, own, trusted_uids)
+        if fd is None:
+            continue
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            continue
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        entries.append((info.st_mtime, os.path.join(root_real, rel_dir, name)))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return entries
+
+
+def _pi_session_candidates(
+    cwd: str,
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> List[Tuple[float, str]]:
+    """Pi sessions for one cwd, from the exact encoded directory only."""
+    held = _pi_sessions_root_fd(ancestor_uids=ancestor_uids)
+    if held is None:
+        return []
+    root_fd, root_real, rel = held
+    own = os.getuid()
+    trusted_uids = _pi_trusted_uids(ancestor_uids)
+    entries: List[Tuple[float, str]] = []
+    try:
+        cwd_dir = _pi_session_dir_name(cwd)
+        if cwd_dir:
+            dir_fd = _orca_open_dir_at(root_fd, cwd_dir, root_real, own, trusted_uids)
+            if dir_fd is not None:
+                try:
+                    entries = _pi_entries_in_dir(
+                        dir_fd, os.path.join(rel, cwd_dir), root_real, own, trusted_uids)
+                finally:
+                    os.close(dir_fd)
+    finally:
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return entries
+
+
+def _pi_session_file_fd(
+    session_path: str,
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Optional[int]:
+    """Open one Pi session file through held root/directory descriptors."""
+    held = _pi_sessions_root_fd(ancestor_uids=ancestor_uids)
+    if held is None:
+        return None
+    root_fd, root_real, rel = held
+    own = os.getuid()
+    trusted_uids = _pi_trusted_uids(ancestor_uids)
+    base = os.path.join(root_real, rel)
+    try:
+        relative = os.path.relpath(os.path.abspath(session_path), base)
+    except (TypeError, ValueError):
+        os.close(root_fd)
+        return None
+    if relative == ".." or relative.startswith(".." + os.sep) or relative == ".":
+        os.close(root_fd)
+        return None
+    parts = [part for part in relative.split(os.sep) if part]
+    if not parts:
+        os.close(root_fd)
+        return None
+    cur: Optional[int] = root_fd
+    try:
+        for part in parts[:-1]:
+            child = _orca_open_dir_at(cur, part, root_real, own, trusted_uids)
+            if cur != root_fd:
+                os.close(cur)
+                cur = None
+            if child is None:
+                return None
+            cur = child
+        return _orca_open_file_at(cur, parts[-1], root_real, own, trusted_uids)
+    finally:
+        if cur is not None:
+            try:
+                os.close(cur)
+            except OSError:
+                pass
+        if cur != root_fd:
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
+
+
+def _pi_open_session_reader(
+    session_path: str,
+    ancestor_uids: Optional[Sequence[int]] = None,
+):
+    """Text reader on the validated Pi descriptor; refuses a swapped path."""
+    fd = _pi_session_file_fd(session_path, ancestor_uids=ancestor_uids)
+    if fd is None:
+        raise OSError("pi session refused")
+    return os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+
+
+def _pi_latest_session_for_cwd(
+    cwd: str,
+    claimed: Optional[Set[str]] = None,
+    *,
+    min_mtime: Optional[float] = None,
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Optional[str]:
+    """Newest unclaimed Pi session for `cwd`, or None."""
+    claimed = claimed or set()
+    for mtime, path in _pi_session_candidates(cwd, ancestor_uids=ancestor_uids):
+        if path in claimed:
+            continue
+        if min_mtime is not None and mtime < min_mtime:
+            continue
+        return path
+    return None
+
+
+def _pi_session_for_process(
+    pid: int,
+    cwd: str,
+    claimed_sessions: Set[str],
+    ancestor_uids: Optional[Sequence[int]] = None,
+) -> Optional[str]:
+    """Pi session owned by one process: its open descriptor, else its cwd."""
+    open_session = get_process_open_session(pid)
+    if open_session and open_session not in claimed_sessions:
+        fd = _pi_session_file_fd(open_session, ancestor_uids=ancestor_uids)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return open_session
+    p_start = get_process_start_time(pid)
+    if p_start <= 0:
+        return None
+    return _pi_latest_session_for_cwd(
+        cwd, claimed_sessions, min_mtime=p_start - 5.0, ancestor_uids=ancestor_uids)
+
+
 def _orca_hold_db_dir(
     db_path: Optional[str],
     trust_root: Optional[str],
@@ -5885,23 +6275,11 @@ def normalize_orca_provider(provider: Any) -> Tuple[str, str]:
     # `pi` is its own provider in Orca's records. Do NOT collapse it into
     # `omp`: the two are separate tools, and an owner-reported roster showed
     # 19 live `pi` sessions wearing the OMP label next to 12 older real `omp`
-    # sessions. The terminal-title heuristic aliases are separate and unchanged.
-    displays = {
-        "omp": "OMP",
-        "pi": "Pi",
-        "opencode": "OpenCode",
-        "agy": "Agy",
-        "claude": "Claude",
-        "codex": "Codex",
-        "grok": "Grok",
-        "hermes": "Hermes",
-        "cursor": "Cursor",
-        "cline": "Cline",
-    }
+    # sessions. The display vocabulary lives in agent_display_name() so a
+    # provider record, a terminal title and a card cannot drift apart.
     if not raw:
         return "unknown", "Unknown"
-    display = displays.get(raw) or (raw[:1].upper() + raw[1:])
-    return raw, redact_secrets(display)[:40]
+    return raw, redact_secrets(agent_display_name(raw))[:40]
 
 
 def _orca_name_present(parent_fd: int, name: str) -> bool:
@@ -6883,6 +7261,33 @@ def read_t3_agents(
             pass
 
 
+def classify_standalone_agent(cmd: str) -> Optional[str]:
+    """Agent type owned by a standalone process from its argv0.
+
+    argv0 is the basename only: a mise install path such as
+    `/home/alberto/.local/share/mise/installs/pi/latest/pi/pi` is Pi, and an
+    `omp` directory anywhere in the parents must not change that. `pi` and
+    `omp` are separate keys on purpose; collapsing them here is the original
+    OMP-label bug.
+    """
+    tokens = cmd.split()
+    first = os.path.basename(tokens[0]) if tokens else ""
+    if first == "omp":
+        return "omp"
+    if first == "pi":
+        return "pi"
+    if first == "agy":
+        # Google Antigravity CLI - no JSONL transcripts; generic enrichment
+        return "agy"
+    if first == "grok":
+        return "grok"
+    if first in ("claude", "codex", "opencode", "cline", "cursor"):
+        return first
+    if first in ("python", "python3") and is_hermes_cli_process(cmd):
+        return "hermes"
+    return None
+
+
 def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], claimed_sessions: Set[str]) -> List[Dict[str, Any]]:
     """Discover AI agents running in normal terminal windows outside of Herdr."""
     standalone = []
@@ -7012,18 +7417,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                 })
                 continue
 
-            agent_type = None
-            if first in ("omp", "pi"):
-                agent_type = "omp"
-            elif first == "agy":
-                # Google Antigravity CLI - no JSONL transcripts; generic enrichment
-                agent_type = "agy"
-            elif first == "grok":
-                agent_type = "grok"
-            elif first in ("claude", "codex", "opencode", "cline", "cursor"):
-                agent_type = first
-            elif first in ("python", "python3") and is_hermes_cli_process(cmd):
-                agent_type = "hermes"
+            agent_type = classify_standalone_agent(cmd)
 
             if agent_type:
                 cwd = info.get("cwd", "")
@@ -7044,10 +7438,9 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                             "origin": "orca",
                             "origin_label": "Orca Session",
                             "agent": agent_type,
-                            "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
+                            "agent_display": agent_display_name(agent_type),
                             "status": "working" if info.get("state") in ("R", "D") else "idle",
-                            "title": (f"{agent_type.upper()} session in {repo_name}"
-                                      if repo_name else f"{agent_type.upper()} session"),
+                            "title": agent_title(agent_type, repo_name),
                             "detail": "Orca native session",
                             "cwd": clean_cwd,
                             "repo": repo_name,
@@ -7131,6 +7524,11 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                             user_goal, detail_text, model_name, status_override, has_question = extract_omp_task_from_session(session_path)
                         else:
                             model_name = get_omp_default_model()
+                    elif agent_type == "pi":
+                        # Pi owns its session's model. There is no Pi default,
+                        # and the OMP default must never leak onto this card.
+                        if os.path.exists(session_path):
+                            user_goal, detail_text, model_name, status_override, has_question = extract_pi_task_from_session(session_path)
                     elif agent_type == "grok":
                         user_goal, detail_text, model_name, status_override, has_question = extract_grok_task_from_session(session_path)
                     elif agent_type == "hermes":
@@ -7149,9 +7547,9 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                 if user_goal:
                     effective_title = user_goal
                 elif repo_name and repo_name not in ("tmp", "~"):
-                    effective_title = f"{agent_type.upper()} session in {repo_name}"
+                    effective_title = agent_title(agent_type, repo_name)
                 else:
-                    effective_title = f"{agent_type.upper()} session ({repo_name or '~'})"
+                    effective_title = agent_title(agent_type, repo_name, parenthetical=True)
 
                 detail_display = detail_text or clean_cwd
                 effective_status = status_override or ("working" if info.get("state") in ("R", "D") else "idle")
@@ -7174,7 +7572,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                         "origin": "t3",
                         "origin_label": "T3 Code",
                         "agent": agent_type,
-                        "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
+                        "agent_display": agent_display_name(agent_type),
                         "status": effective_status,
                         "title": effective_title,
                         "detail": detail_display,
@@ -7203,7 +7601,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                     "origin": "terminal",
                     "origin_label": f"Terminal ({term_name.capitalize()})",
                     "agent": agent_type,
-                    "agent_display": agent_type.upper() if agent_type == "omp" else agent_type.capitalize(),
+                    "agent_display": agent_display_name(agent_type),
                     "status": effective_status,
                     "title": effective_title,
                     "detail": detail_display,
@@ -7443,6 +7841,8 @@ def fetch_all_agents() -> Dict[str, Any]:
 
             if agent_type == "omp" and session_path:
                 user_goal, detail_text, model_name, status_override, has_question = extract_omp_task_from_session(session_path)
+            elif agent_type == "pi" and session_path:
+                user_goal, detail_text, model_name, status_override, has_question = extract_pi_task_from_session(session_path)
             elif agent_type == "grok" and session_path:
                 user_goal, detail_text, model_name, status_override, has_question = extract_grok_task_from_session(session_path)
             elif agent_type == "hermes" and not remote_machine:
@@ -7478,7 +7878,7 @@ def fetch_all_agents() -> Dict[str, Any]:
             elif repo_name and repo_name not in ("tmp", "~"):
                 effective_title = f"Working in {repo_name}"
             else:
-                effective_title = f"{agent_type.upper()} session"
+                effective_title = agent_title(agent_type)
             # Hermes screen evidence outranks stale detector state; Herdr's agent_status remains fallback.
             if agent_type == "hermes" and screen_status:
                 status_override = screen_status
@@ -7494,7 +7894,7 @@ def fetch_all_agents() -> Dict[str, Any]:
                 if remote_machine
                 else ("Herdr (Desktop)" if is_hermes_desktop else "Herdr")
             )
-            display_name = "Hermes Desktop" if is_hermes_desktop else (agent_type.upper() if agent_type == "omp" else agent_type.capitalize())
+            display_name = "Hermes Desktop" if is_hermes_desktop else agent_display_name(agent_type)
 
             if status == "working":
                 working_count += 1
@@ -7594,7 +7994,7 @@ def fetch_all_agents() -> Dict[str, Any]:
                 session_path = None
                 is_hermes_desktop = agent_type == "hermes" and "desktop" in foreground_argv
 
-                if agent_type in ("omp", "grok") and foreground_pid:
+                if agent_type in ("omp", "pi", "grok") and foreground_pid:
                     # A core terminal names the agent's PID, so the session is the
                     # one that process actually runs: no "latest in this cwd"
                     # fallback, which would hand one agent another's transcript.
@@ -7603,6 +8003,8 @@ def fetch_all_agents() -> Dict[str, Any]:
                         claimed_sessions.add(session_path)
                         if agent_type == "omp":
                             user_goal, detail_text, model_name, status_override, has_question = extract_omp_task_from_session(session_path)
+                        elif agent_type == "pi":
+                            user_goal, detail_text, model_name, status_override, has_question = extract_pi_task_from_session(session_path)
                         else:
                             user_goal, detail_text, model_name, status_override, has_question = extract_grok_task_from_session(session_path)
                     if agent_type == "omp":
@@ -7637,11 +8039,11 @@ def fetch_all_agents() -> Dict[str, Any]:
                 elif repo_name and repo_name not in ("tmp", "~"):
                     effective_title = f"Working in {repo_name}"
                 else:
-                    effective_title = f"{agent_type.upper()} session"
+                    effective_title = agent_title(agent_type)
 
                 origin = "herdr_desktop" if is_hermes_desktop else "herdr"
                 origin_label = "Herdr (Desktop)" if is_hermes_desktop else "Herdr"
-                display_name = "Hermes Desktop" if is_hermes_desktop else (agent_type.upper() if agent_type == "omp" else agent_type.capitalize())
+                display_name = "Hermes Desktop" if is_hermes_desktop else agent_display_name(agent_type)
 
                 if status == "working":
                     working_count += 1

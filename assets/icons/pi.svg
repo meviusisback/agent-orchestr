@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <rect width="24" height="24" rx="5" fill="#A78BFA" fill-opacity="0.15"/>
+  <!-- Pi: a P and its i-dot, violet to distinguish it from the OMP mark. -->
+  <path d="M6 18V7h6.5a4 4 0 0 1 0 8H9" stroke="#A78BFA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="18" cy="7" r="1.6" fill="#A78BFA"/>
+  <path d="M18 11v7" stroke="#A78BFA" stroke-width="2" stroke-linecap="round"/>
+</svg>
