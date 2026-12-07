@@ -230,7 +230,7 @@ def confined_path(
     roots: Sequence[str],
     *,
     trust_root: str = "/",
-    ancestor_uids: Sequence[int] = (os.geteuid(), 0),
+    ancestor_uids: Sequence[int] = (0,),
     uid: Optional[int] = None,
     home: Optional[str] = None,
 ) -> str:
