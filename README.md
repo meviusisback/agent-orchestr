@@ -138,6 +138,7 @@ python3 tests/test_orca_cli_bounds.py      # Orca CLI bounds, tick budget, group
 python3 tests/test_audit_hardening.py      # peer header deadline, Claude hook status confined reads
 python3 tests/test_t3_agents.py            # T3 Code thread states, redaction, confinement, dedup, focus/kill
 python3 tests/test_orca_sessions.py        # Orca domain DB reader, state mapping, dedup, ancestor guard, refusals
+python3 tests/test_pi_standalone.py        # Pi vs OMP label agreement, Pi session root, no OMP default
 ```
 
 Tests that need a host capability the sandbox cannot provide — a writable user-owned `$HOME` for the T3/Claude trust-walk fixtures, or a runtime directory whose ancestors are owned by root/this uid for the Orca journal — skip loudly with that reason instead of failing; the rest of the suite still runs.

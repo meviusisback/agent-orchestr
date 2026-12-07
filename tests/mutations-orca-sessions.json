@@ -432,5 +432,61 @@
     "find": "    t = re.sub(r\"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]{0,262144}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----\", \"[PRIVATE KEY REDACTED]\", t)\n",
     "replace": "    t = re.sub(r\"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]{0,262144}?-----END [A-Z0-9 ]*PRIVATE KEY-----\", \"[PRIVATE KEY REDACTED]\", t)\n",
     "test": "tests.test_peer_sources.RedactionShapes.test_new_key_shapes_are_redacted_and_context_survives"
+  },
+  {
+    "name": "standalone pi argv0 is pi, not omp",
+    "file": "agent_ctl.py",
+    "find": "    if first == \"pi\":\n        return \"pi\"\n    if first == \"agy\":\n",
+    "replace": "    if first == \"pi\":\n        return \"omp\"\n    if first == \"agy\":\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_every_label_source_keeps_pi_and_omp_distinct"
+  },
+  {
+    "name": "pi sessions are read from the pi root",
+    "file": "agent_ctl.py",
+    "find": "    if agent_type == \"pi\":\n        return PI_SESSIONS_DIR\n    return None\n",
+    "replace": "    if agent_type == \"pi\":\n        return OMP_SESSIONS_DIR\n    return None\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_latest_session_is_read_from_the_tool_own_root"
+  },
+  {
+    "name": "pi model comes from the top-level modelId",
+    "file": "agent_ctl.py",
+    "find": "                    elif entry.get(\"type\") == \"model_change\" and entry.get(\"modelId\"):\n                        # Pi records the model as a top-level `modelId`.\n                        model_name = entry[\"modelId\"]\n",
+    "replace": "                    elif False:\n                        # Pi records the model as a top-level `modelId`.\n                        model_name = entry[\"modelId\"]\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_pi_reads_modelId_and_has_no_default_model"
+  },
+  {
+    "name": "pi never inherits the omp default model",
+    "file": "agent_ctl.py",
+    "find": "    return _extract_jsonl_session_task(session_path, \"\")\n",
+    "replace": "    return _extract_jsonl_session_task(session_path, get_omp_default_model())\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_pi_reads_modelId_and_has_no_default_model"
+  },
+  {
+    "name": "standalone pi enriches from its own extractor",
+    "file": "agent_ctl.py",
+    "find": "                        # Pi owns its session's model. There is no Pi default,\n                        # and the OMP default must never leak onto this card.\n                        if os.path.exists(session_path):\n                            user_goal, detail_text, model_name, status_override, has_question = extract_pi_task_from_session(session_path)\n",
+    "replace": "                        # Pi owns its session's model. There is no Pi default,\n                        # and the OMP default must never leak onto this card.\n                        if os.path.exists(session_path):\n                            user_goal, detail_text, model_name, status_override, has_question = extract_omp_task_from_session(session_path)\n",
+    "test": "tests.test_pi_standalone.TestStandalonePiCard.test_pi_without_a_session_model_shows_no_model"
+  },
+  {
+    "name": "orca pi terminal enriches from the pi extractor",
+    "file": "agent_ctl.py",
+    "find": "                elif agent_type == \"pi\" and os.path.exists(session_path):\n                    user_goal, detail_text, model_name, status_override, has_question = extract_pi_task_from_session(session_path)\n",
+    "replace": "                elif agent_type == \"omp\" and os.path.exists(session_path):\n                    user_goal, detail_text, model_name, status_override, has_question = extract_pi_task_from_session(session_path)\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_orca_pi_terminal_reads_the_pi_session_model"
+  },
+  {
+    "name": "display rule only uppercases omp",
+    "file": "agent_ctl.py",
+    "find": "    return \"OMP\" if value == \"omp\" else value.capitalize()\n",
+    "replace": "    return value.upper()\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_display_rule_only_uppercases_omp"
+  },
+  {
+    "name": "herdr-core pi stays pi",
+    "file": "agent_ctl.py",
+    "find": "HERDR_CORE_AGENT_NAMES = {\n    \"omp\": \"omp\",\n    \"pi\": \"pi\",\n",
+    "replace": "HERDR_CORE_AGENT_NAMES = {\n    \"omp\": \"omp\",\n    \"pi\": \"omp\",\n",
+    "test": "tests.test_pi_standalone.TestLabelAgreement.test_herdr_core_roster_keeps_pi_and_omp_distinct"
   }
 ]
