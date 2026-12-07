@@ -29,6 +29,21 @@ spec.loader.exec_module(ac)
 # function before any patch and delegate non-/proc patterns to it.
 _REAL_GLOB = glob_module.glob
 
+# The Pi reader anchors its trust walk at the validated home. A temp fixture
+# under TMPDIR has a world-writable /tmp ancestor, so anchor the walk at the
+# fixture root itself: its own owner/mode are still checked, and every level
+# below it goes through the real chain walk. Production is untouched.
+_REAL_CHAIN_TRUSTED = ac._chain_trusted
+
+
+def _fixture_chain_trusted(path, ancestor_uids, trust_root):
+    if path == trust_root:
+        return ac._trusted_dir(path, ancestor_uids)
+    return _REAL_CHAIN_TRUSTED(path, ancestor_uids, trust_root)
+
+
+ac._chain_trusted = _fixture_chain_trusted
+
 MISE_PI = "/home/alberto/.local/share/mise/installs/pi/latest/pi/pi"
 MISE_OMP = "/home/alberto/.local/share/mise/installs/omp/latest/omp/omp"
 OMP_DEFAULT = "muse-spark-1.3-contributor"
@@ -68,8 +83,8 @@ def _pi_dir_for(root: str, cwd: str) -> str:
 
 
 def _temp_home(case) -> str:
-    """A 0700 home under the real home, so validated_home() can trust it."""
-    home = tempfile.mkdtemp(dir=os.path.expanduser("~"), prefix=".pi-standalone-test-")
+    """A 0700 fixture home under TMPDIR; never inside the real $HOME."""
+    home = tempfile.mkdtemp(prefix="pi-standalone-home-")
     case.addCleanup(shutil.rmtree, home, True)
     return home
 
@@ -183,9 +198,9 @@ class TestLabelAgreement(unittest.TestCase):
 class TestPiSessionSource(unittest.TestCase):
     def setUp(self):
         self.home = _temp_home(self)
-        home_env = mock.patch.dict(os.environ, {"HOME": self.home})
-        home_env.start()
-        self.addCleanup(home_env.stop)
+        home_patch = mock.patch.object(ac, "validated_home", return_value=self.home)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.pi_dir = os.path.join(self.home, ".pi", "agent", "sessions")
@@ -308,6 +323,48 @@ class TestPiSessionSource(unittest.TestCase):
             self.assertEqual(ac.extract_pi_task_from_session(fifo)[2], None)
         self.assertLess(time.monotonic() - started, 1.0)
 
+    def test_symlinked_pi_session_is_not_stat_ed_or_listed(self):
+        session_dir = _pi_dir_for(self.pi_dir, self.cwd)
+        os.makedirs(session_dir, exist_ok=True)
+        os.unlink(self.pi_session)
+        outside = os.path.join(self.home, "outside.jsonl")
+        _write_session(outside, self.cwd, "modelId", "outside-model")
+        link = os.path.join(session_dir, "link.jsonl")
+        os.symlink(outside, link)
+        seen = []
+        real_stat = os.stat
+
+        def recorded_stat(path, *args, **kwargs):
+            seen.append(os.fspath(path))
+            return real_stat(path, *args, **kwargs)
+
+        with self._patched_dirs(), \
+             mock.patch.object(ac.os, "stat", side_effect=recorded_stat):
+            self.assertEqual(ac._pi_session_candidates(self.cwd), [])
+            self.assertIsNone(ac.find_latest_session_for_cwd("pi", self.cwd))
+        self.assertNotIn(link, seen)
+        self.assertNotIn(outside, seen)
+
+    def test_omp_candidate_glob_does_not_stat_symlink_targets(self):
+        os.unlink(self.omp_session)
+        session_dir = _encoded_dir(self.omp_dir, "Work")
+        outside = os.path.join(self.home, "outside-omp.jsonl")
+        _write_session(outside, self.cwd, "model", "outside-model")
+        link = os.path.join(session_dir, "link.jsonl")
+        os.symlink(outside, link)
+        real_getmtime = os.path.getmtime
+        stat_calls = []
+
+        def recording_getmtime(path):
+            stat_calls.append(os.fspath(path))
+            return real_getmtime(path)
+
+        with self._patched_dirs(), \
+             mock.patch.object(ac.os.path, "getmtime", side_effect=recording_getmtime):
+            self.assertEqual(ac._session_candidates_for_cwd(self.omp_dir, self.cwd), [])
+        self.assertNotIn(link, stat_calls)
+        self.assertNotIn(outside, stat_calls)
+
     def test_orca_pi_terminal_reads_the_pi_session_model(self):
         term = {"handle": "h-pi", "connected": True, "title": "Pi",
                 "worktreePath": self.cwd, "branch": "main", "lastOutputAt": 1}
@@ -340,9 +397,9 @@ class TestStandalonePiCard(unittest.TestCase):
 
     def setUp(self):
         self.home = _temp_home(self)
-        home_env = mock.patch.dict(os.environ, {"HOME": self.home})
-        home_env.start()
-        self.addCleanup(home_env.stop)
+        home_patch = mock.patch.object(ac, "validated_home", return_value=self.home)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.pi_dir = os.path.join(self.home, ".pi", "agent", "sessions")

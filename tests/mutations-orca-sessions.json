@@ -572,5 +572,19 @@
     "find": "        sessions_root = _agent_sessions_dir(agent_type)\n        if not sessions_root or _within(os.path.realpath(open_s), sessions_root):\n            return open_s\n",
     "replace": "        sessions_root = _agent_sessions_dir(agent_type)\n        if True:\n            return open_s\n",
     "test": "tests.test_pi_standalone.TestPiSessionSource.test_a_pi_process_holding_an_omp_fd_does_not_borrow_it"
+  },
+  {
+    "name": "omp candidates skip symlinks before stat",
+    "file": "agent_ctl.py",
+    "find": "                if os.path.islink(m) or not _within(os.path.realpath(m), root_real):\n                    continue\n",
+    "replace": "                if False:\n                    continue\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_omp_candidate_glob_does_not_stat_symlink_targets"
+  },
+  {
+    "name": "pi listing opens session leaves with O_NOFOLLOW",
+    "file": "agent_ctl.py",
+    "find": "        fd = _orca_open_file_at(dir_fd, name, root_real, own, trusted_uids)\n        if fd is None:\n            continue\n",
+    "replace": "        fd = os.open(os.path.join(root_real, rel_dir, name), os.O_RDONLY)\n        if fd is None:\n            continue\n",
+    "test": "tests.test_pi_standalone.TestPiSessionSource.test_symlinked_pi_session_is_not_stat_ed_or_listed"
   }
 ]

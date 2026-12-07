@@ -3033,8 +3033,19 @@ def _session_candidates_for_cwd(
             matches = glob.glob(os.path.join(sessions_dir, "*-tmp*", "*.jsonl"))
         if not matches and fallback_any:
             matches = glob.glob(os.path.join(sessions_dir, "*", "*.jsonl"))
-        matches.sort(key=os.path.getmtime, reverse=True)
-        return matches
+        root_real = os.path.realpath(sessions_dir)
+        safe: List[str] = []
+        for m in matches:
+            try:
+                # Never follow a symlink candidate, and never inspect a path
+                # whose target resolves outside this tool's session root.
+                if os.path.islink(m) or not _within(os.path.realpath(m), root_real):
+                    continue
+            except OSError:
+                continue
+            safe.append(m)
+        safe.sort(key=os.path.getmtime, reverse=True)
+        return safe
     except Exception:
         return []
 
