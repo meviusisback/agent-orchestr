@@ -1,20 +1,24 @@
 // Model.js - Helper functions for Agent Orchestrator QML UI.
 
-function statusColor(status, fg, accent, urgent) {
+// Status is meaning, so it takes palette roles from the caller (the panel passes
+// itself, so bar.foreground and bar.urgent still win): a finished run reads as
+// muted secondary — the palette has no success role — a waiting one as the
+// theme's warning, a failure as urgent.
+function statusColor(status, palette) {
   var s = String(status || "").toLowerCase()
   if (s === "completed" || s === "done") {
-    return "#10B981"
+    return palette.muted
   }
   if (s === "working" || s === "busy" || s === "running") {
-    return accent || "#38BDF8"
+    return palette.accent
   }
   if (s === "waiting" || s === "prompt" || s === "input") {
-    return "#F59E0B"
+    return palette.warning
   }
   if (s === "error" || s === "failed") {
-    return urgent || "#EF4444"
+    return palette.urgent
   }
-  return Qt.darker(fg || "#FFFFFF", 1.8)
+  return Qt.darker(palette.foreground, 1.8)
 }
 
 function statusBadgeText(status, waitingKind) {
@@ -28,20 +32,6 @@ function statusBadgeText(status, waitingKind) {
   if (s === "error") return "ERROR"
   if (s === "unknown") return "UNKNOWN"
   return "IDLE"
-}
-
-function originColor(origin) {
-  var o = String(origin || "").toLowerCase()
-  if (o === "orca") return "#22D3EE"
-  if (o === "t3") return "#818CF8"
-  if (o === "herdr_remote") return "#F97316"
-  // Lime, not the teal #34D399: that sat CIELAB dE 9.1 from the DONE green
-  // #10B981, so a completed peer card was green in four places at once. This is
-  // the widest separation of every candidate (min dE 58.6 across all origins).
-  if (o === "hermes_peer") return "#A3E635"
-  if (o.indexOf("desktop") >= 0) return "#F59E0B"
-  if (o === "terminal") return "#38BDF8"
-  return "#A855F7"
 }
 
 function originBadgeText(origin) {

@@ -23,6 +23,10 @@ Panel {
   readonly property color dim: Qt.darker(foreground, 1.6)
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color accent: Commons.Color.accent
+  // Roles, never literals: a waiting agent is a real caution, a finished one is
+  // secondary (the palette has no success role).
+  readonly property color warning: Commons.Color.warning
+  readonly property color muted: Commons.Color.muted
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color track: Style.selectedFillFor(foreground, Commons.Color.accent)
 
@@ -406,7 +410,7 @@ Panel {
     text: "󰚩" // nf-md-robot: glyph path follows theme + activeColor on shell 4.5
     tooltipText: Model.getTooltipText(root.summary)
     active: root.summary.working > 0 || root.summary.waiting > 0
-    activeColor: root.summary.waiting > 0 ? "#F59E0B" : root.accent
+    activeColor: root.summary.waiting > 0 ? root.warning : root.accent
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) {
         root.fetchStatus()
@@ -428,7 +432,7 @@ Panel {
       implicitWidth: badgeInnerRow.implicitWidth + Style.space(6)
       implicitHeight: Style.space(13)
       radius: Style.space(7)
-      color: root.summary.waiting > 0 ? "#F59E0B" : (root.summary.working > 0 ? root.accent : root.alpha(root.foreground, 0.2))
+      color: root.summary.waiting > 0 ? root.warning : (root.summary.working > 0 ? root.accent : root.alpha(root.foreground, 0.2))
 
       RowLayout {
         id: badgeInnerRow
@@ -477,7 +481,7 @@ Panel {
         textFormat: Text.PlainText
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
-        color: root.summary.waiting > 0 ? "#F59E0B" : (root.summary.working > 0 ? root.accent : root.foreground)
+        color: root.summary.waiting > 0 ? root.warning : (root.summary.working > 0 ? root.accent : root.foreground)
       }
 
       Text {
@@ -487,7 +491,7 @@ Panel {
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption || Style.space(11)
         font.weight: (root.summary.working > 0 || root.summary.waiting > 0) ? Font.DemiBold : Font.Normal
-        color: root.summary.waiting > 0 ? "#F59E0B" : (root.summary.working > 0 ? root.foreground : root.dim)
+        color: root.summary.waiting > 0 ? root.warning : (root.summary.working > 0 ? root.foreground : root.dim)
         elide: Text.ElideRight
         Layout.maximumWidth: Style.space(220)
       }
@@ -498,7 +502,7 @@ Panel {
         implicitWidth: Style.space(6)
         implicitHeight: Style.space(6)
         radius: Style.space(3)
-        color: root.summary.waiting > 0 ? "#F59E0B" : root.accent
+        color: root.summary.waiting > 0 ? root.warning : root.accent
         opacity: root.pulseOpacity
       }
     }
@@ -541,7 +545,7 @@ Panel {
 
         Text {
           text: ""
-          color: root.summary.waiting > 0 ? "#F59E0B" : (root.summary.working > 0 ? root.accent : root.foreground)
+          color: root.summary.waiting > 0 ? root.warning : (root.summary.working > 0 ? root.accent : root.foreground)
           textFormat: Text.PlainText
           font.family: root.fontFamily
           font.pixelSize: Style.space(32)
@@ -631,15 +635,15 @@ Panel {
             radius: Style.space(13)
             color: {
               if (root.selectedFilter !== modelData.id) return root.alpha(root.foreground, 0.06)
-              if (modelData.id === "completed") return root.alpha("#10B981", 0.2)
-              if (modelData.id === "waiting") return root.alpha("#F59E0B", 0.2)
+              if (modelData.id === "completed") return root.alpha(root.muted, 0.2)
+              if (modelData.id === "waiting") return root.alpha(root.warning, 0.2)
               return root.alpha(root.accent, 0.2)
             }
             border.width: 1
             border.color: {
               if (root.selectedFilter !== modelData.id) return "transparent"
-              if (modelData.id === "completed") return "#10B981"
-              if (modelData.id === "waiting") return "#F59E0B"
+              if (modelData.id === "completed") return root.muted
+              if (modelData.id === "waiting") return root.warning
               return root.accent
             }
 
@@ -652,8 +656,8 @@ Panel {
               font.weight: root.selectedFilter === modelData.id ? Font.DemiBold : Font.Normal
               color: {
                 if (root.selectedFilter !== modelData.id) return root.foreground
-                if (modelData.id === "completed") return "#10B981"
-                if (modelData.id === "waiting") return "#F59E0B"
+                if (modelData.id === "completed") return root.muted
+                if (modelData.id === "waiting") return root.warning
                 return root.accent
               }
             }
@@ -692,15 +696,15 @@ Panel {
               if (cardMouseArea.containsPress) return root.track
               if (cardMouseArea.containsMouse) return root.alpha(root.foreground, 0.1)
               if (modelData.status === "working") return root.alpha(root.accent, 0.08)
-              if (modelData.status === "completed" || modelData.status === "done") return root.alpha("#10B981", 0.08)
-              if (modelData.status === "waiting") return root.alpha("#F59E0B", 0.1)
+              if (modelData.status === "completed" || modelData.status === "done") return root.alpha(root.muted, 0.08)
+              if (modelData.status === "waiting") return root.alpha(root.warning, 0.1)
               return root.alpha(root.foreground, 0.04)
             }
             border.width: (modelData.status === "working" || modelData.status === "waiting" || modelData.status === "completed" || modelData.status === "done") ? 1.5 : 1
             border.color: {
               if (modelData.status === "working") return root.alpha(root.accent, root.pulseOpacity * 0.8)
-              if (modelData.status === "completed" || modelData.status === "done") return root.alpha("#10B981", 0.6)
-              if (modelData.status === "waiting") return root.alpha("#F59E0B", root.pulseOpacity * 0.8)
+              if (modelData.status === "completed" || modelData.status === "done") return root.alpha(root.muted, 0.6)
+              if (modelData.status === "waiting") return root.alpha(root.warning, root.pulseOpacity * 0.8)
               if (modelData.focused) return root.alpha(root.foreground, 0.3)
               return root.alpha(root.foreground, 0.08)
             }
@@ -752,7 +756,10 @@ Panel {
                   Layout.maximumWidth: Style.space(140)
                 }
 
-                // Origin Pill (Herdr vs Terminal vs Desktop)
+                // Origin Pill (Herdr vs Terminal vs Desktop). Identity is content:
+                // the vendor hue lives in the brand mark beside it
+                // (assets/icons/*.svg), so the pill itself takes the theme
+                // foreground instead of repeating that colour as chrome.
                 Rectangle {
                   // Capped + elided like the model chip below: a peer name is
                   // user-controlled (up to 64 chars upstream), and an uncapped
@@ -761,9 +768,9 @@ Panel {
                   implicitWidth: Math.min(originRow.implicitWidth + Style.space(8), Style.space(96))
                   implicitHeight: Style.space(16)
                   radius: Style.space(4)
-                  color: root.alpha(Model.originColor(modelData.origin), 0.15)
+                  color: root.alpha(root.foreground, 0.15)
                   border.width: 1
-                  border.color: root.alpha(Model.originColor(modelData.origin), 0.4)
+                  border.color: root.alpha(root.foreground, 0.4)
 
                   RowLayout {
                     id: originRow
@@ -782,7 +789,7 @@ Panel {
                       textFormat: Text.PlainText
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(8)
-                      color: Model.originColor(modelData.origin)
+                      color: root.foreground
                     }
                     Text {
                       // A peer card carries its own badge ("PEER · <name>"); every
@@ -794,7 +801,7 @@ Panel {
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(8)
                       font.bold: true
-                      color: Model.originColor(modelData.origin)
+                      color: root.foreground
                     }
                   }
                 }
@@ -827,9 +834,9 @@ Panel {
                   implicitWidth: statusPillRow.implicitWidth + Style.space(8)
                   implicitHeight: Style.space(18)
                   radius: Style.space(9)
-                  color: root.alpha(Model.statusColor(modelData.status, root.foreground, root.accent, root.urgent), 0.2)
+                  color: root.alpha(Model.statusColor(modelData.status, root), 0.2)
                   border.width: 1
-                  border.color: Model.statusColor(modelData.status, root.foreground, root.accent, root.urgent)
+                  border.color: Model.statusColor(modelData.status, root)
 
                   RowLayout {
                     id: statusPillRow
@@ -841,7 +848,7 @@ Panel {
                       width: Style.space(5)
                       height: Style.space(5)
                       radius: Style.space(3)
-                      color: Model.statusColor(modelData.status, root.foreground, root.accent, root.urgent)
+                      color: Model.statusColor(modelData.status, root)
                       opacity: modelData.status === "working" ? root.pulseOpacity : 1.0
                     }
 
@@ -851,7 +858,7 @@ Panel {
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(9)
                       font.bold: true
-                      color: Model.statusColor(modelData.status, root.foreground, root.accent, root.urgent)
+                      color: Model.statusColor(modelData.status, root)
                     }
                   }
                 }
@@ -912,7 +919,7 @@ Panel {
                 font.pixelSize: Style.space(10)
                 font.italic: modelData.status === "idle"
                 color: {
-                  if (modelData.status === "waiting") return "#F59E0B"
+                  if (modelData.status === "waiting") return root.warning
                   if (modelData.status === "working") return root.accent
                   return root.dim
                 }
@@ -1000,7 +1007,7 @@ Panel {
               width: Style.space(6)
               height: Style.space(6)
               radius: Style.space(3)
-              color: root.rawData.connected ? "#10B981" : "#38BDF8"
+              color: root.rawData.connected ? root.accent : root.muted
             }
             Text {
               text: (root.rawData.connected && root.rawData.orca_connected) ? "Herdr · Terminal · Orca Live"
