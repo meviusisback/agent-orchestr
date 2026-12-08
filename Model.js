@@ -1,25 +1,156 @@
 // Model.js - Helper functions for Agent Orchestrator QML UI.
 
-function statusColor(status, fg, accent, urgent) {
+// Status is meaning, so every colour here is a palette role from the caller: the
+// theme's warning/urgent/accent, the undimmed foreground for the idle baseline,
+// and — for a finished run — the dimmest foreground that still clears
+// STATUS_DIM_TARGET against the surface it is drawn on. No literal lives here.
+
+// WCAG 1.4.3 asks 4.5:1 of body text; the extra 0.1 is margin for the 8-bit
+// rounding of the resolved colour. The target is the *floor*: a finished state
+// may never sit below it, so the fade is solved per theme instead of being a
+// fixed alpha — the same alpha that keeps 4.5:1 on a dark theme drops to ~3.9:1
+// on catppuccin-latte and rose-pine, whose foreground only starts at 7.1-7.5:1.
+var STATUS_DIM_TARGET = 4.6
+
+function channelLuminance(c) {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+function relativeLuminance(c) {
+  return 0.2126 * channelLuminance(c.r) + 0.7152 * channelLuminance(c.g) + 0.0722 * channelLuminance(c.b)
+}
+
+function contrastRatio(a, b) {
+  var la = relativeLuminance(a)
+  var lb = relativeLuminance(b)
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+}
+
+// `amount` 0 keeps the colour, 1 lands on the surface.
+function fadeToward(colour, surface, amount) {
+  return {
+    r: colour.r + (surface.r - colour.r) * amount,
+    g: colour.g + (surface.g - colour.g) * amount,
+    b: colour.b + (surface.b - colour.b) * amount
+  }
+}
+
+// The dimmest fade of `foreground` toward `surface` that still clears `target`.
+// Contrast falls as `amount` rises, so the largest feasible fade is the boundary
+// found here; returning a solid colour keeps every alpha a caller derives from
+// it (pill fill, card fill, card border) meaningful.
+function dimmestToContrast(foreground, surface, target) {
+  var lo = 0
+  var hi = 1
+  for (var i = 0; i < 40; i++) {
+    var mid = (lo + hi) / 2
+    if (contrastRatio(fadeToward(foreground, surface, mid), surface) >= target) lo = mid
+    else hi = mid
+  }
+  return fadeToward(foreground, surface, lo)
+}
+
+// Fill alphas the pill and the card draw the state colour at. One source: the
+// contrast test rebuilds the exact composite the label sits on from these, so a
+// fill change cannot silently move the text below its floor.
+var STATUS_PILL_ALPHA = 0.2
+
+function statusPillAlpha() {
+  return STATUS_PILL_ALPHA
+}
+
+function statusCardAlpha(status) {
+  var s = String(status || "").toLowerCase()
+  if (s === "waiting" || s === "prompt" || s === "input") return 0.1
+  if (s === "working" || s === "busy" || s === "running") return 0.08
+  if (s === "completed" || s === "done") return 0.08
+  return 0.04
+}
+
+// The background the pill's label is actually drawn on: the state colour at
+// STATUS_PILL_ALPHA over the card's tint over the surface. The test measures the
+// label against exactly this, not against the bare surface.
+function statusLabelBackground(status, palette) {
+  var colour = statusColor(status, palette)
+  var card = fadeToward(colour, palette.surface, 1 - statusCardAlpha(status))
+  return fadeToward(colour, card, 1 - STATUS_PILL_ALPHA)
+}
+
+// The words on a pill. The state colour carries the state on the pill's fill and
+// border; a finished run's words are the theme foreground, the one value that is
+// measured against that composite. The dim grey set as its own label measured
+// 2.99:1 on nord and 3.15:1 on saule, which is the finding this split answers.
+function statusLabelColor(status, palette) {
+  var s = String(status || "").toLowerCase()
+  if (s === "completed" || s === "done") return palette.foreground
+  return statusColor(status, palette)
+}
+
+// A shape per state, on the pill next to its words: on a theme whose roles
+// collide (saule sets yellow == accent) two states share a colour, so the mark
+// and the word are what tell them apart. idle and unknown resolve to the same
+// colour everywhere, so they need different shapes as well as different words.
+function statusMark(status) {
+  var s = String(status || "").toLowerCase()
+  if (s === "completed" || s === "done") return "✓"
+  if (s === "working" || s === "busy" || s === "running") return "●"
+  if (s === "waiting" || s === "prompt" || s === "input") return "?"
+  if (s === "error" || s === "failed") return "!"
+  if (s === "idle") return "·"
+  return "○"
+}
+
+// The bar badge has room for a count and nothing else, so a state that is
+// waiting on a human carries a mark of its own. Colours alone cannot do it: on
+// a theme whose warning role equals its accent (saule) the count would read as
+// "working".
+function barBadgeText(summary) {
+  var s = summary || {}
+  var waiting = Number(s.waiting) || 0
+  var working = Number(s.working) || 0
+  var total = Number(s.total) || 0
+  var count = waiting > 0 ? waiting : (working > 0 ? working : total)
+  return count + (waiting > 0 ? "?" : "")
+}
+
+// The bar badge has room for a count and nothing else, so a state that is
+// waiting on a human carries a mark of its own. Colours alone cannot do it: on
+// a theme whose warning role equals its accent (saule) the count would read as
+// "working".
+function barBadgeText(summary) {
+  var s = summary || {}
+  var waiting = Number(s.waiting) || 0
+  var working = Number(s.working) || 0
+  var total = Number(s.total) || 0
+  var count = waiting > 0 ? waiting : (working > 0 ? working : total)
+  return count + (waiting > 0 ? "?" : "")
+}
+
+function statusColor(status, palette) {
   var s = String(status || "").toLowerCase()
   if (s === "completed" || s === "done") {
-    return "#10B981"
+    var dim = dimmestToContrast(palette.foreground, palette.surface, STATUS_DIM_TARGET)
+    return Qt.rgba(dim.r, dim.g, dim.b, 1)
   }
   if (s === "working" || s === "busy" || s === "running") {
-    return accent || "#38BDF8"
+    return palette.accent
   }
   if (s === "waiting" || s === "prompt" || s === "input") {
-    return "#F59E0B"
+    return palette.warning
   }
   if (s === "error" || s === "failed") {
-    return urgent || "#EF4444"
+    return palette.urgent
   }
-  return Qt.darker(fg || "#FFFFFF", 1.8)
+  // Idle is the undimmed baseline, not another dimmed state: a run that is doing
+  // nothing is the reference every other state is read against. Dimming it made
+  // it collide with the finished grey, which is the bug this mapping exists to
+  // keep out.
+  return palette.foreground
 }
 
 function statusBadgeText(status, waitingKind) {
   var s = String(status || "").toLowerCase()
-  if (s === "completed" || s === "done") return "DONE ✓"
+  if (s === "completed" || s === "done") return "DONE"
   if (s === "working") return "ACTIVE"
   if (s === "waiting") {
     // Waiting on an approval is not the same affordance as a question.
@@ -28,20 +159,6 @@ function statusBadgeText(status, waitingKind) {
   if (s === "error") return "ERROR"
   if (s === "unknown") return "UNKNOWN"
   return "IDLE"
-}
-
-function originColor(origin) {
-  var o = String(origin || "").toLowerCase()
-  if (o === "orca") return "#22D3EE"
-  if (o === "t3") return "#818CF8"
-  if (o === "herdr_remote") return "#F97316"
-  // Lime, not the teal #34D399: that sat CIELAB dE 9.1 from the DONE green
-  // #10B981, so a completed peer card was green in four places at once. This is
-  // the widest separation of every candidate (min dE 58.6 across all origins).
-  if (o === "hermes_peer") return "#A3E635"
-  if (o.indexOf("desktop") >= 0) return "#F59E0B"
-  if (o === "terminal") return "#38BDF8"
-  return "#A855F7"
 }
 
 function originBadgeText(origin) {

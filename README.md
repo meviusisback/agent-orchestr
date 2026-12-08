@@ -74,6 +74,8 @@ omarchy shell meviusisback.agent-orchestr refresh  # force live refresh
 
 ## Requirements
 
+The plugin binds the shell's `warning` palette role, which only exists from **Omarchy 4.6.0** (released 2026-12-05). An older shell binds it `undefined`, so a waiting agent's status colour goes blank — run 4.6.0 or newer.
+
 - Omarchy with Hyprland and the Quickshell shell
 - `python3` (collector uses the standard library plus `http.client`)
 - One or more agent runtimes to watch: Herdr, T3 Code, OMP, Hermes CLI/Desktop, Claude Code, Codex, OpenCode, Agy, Grok — standalone terminal windows are picked up with nothing installed
