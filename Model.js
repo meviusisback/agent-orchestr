@@ -50,6 +50,82 @@ function dimmestToContrast(foreground, surface, target) {
   return fadeToward(foreground, surface, lo)
 }
 
+// Fill alphas the pill and the card draw the state colour at. One source: the
+// contrast test rebuilds the exact composite the label sits on from these, so a
+// fill change cannot silently move the text below its floor.
+var STATUS_PILL_ALPHA = 0.2
+
+function statusPillAlpha() {
+  return STATUS_PILL_ALPHA
+}
+
+function statusCardAlpha(status) {
+  var s = String(status || "").toLowerCase()
+  if (s === "waiting" || s === "prompt" || s === "input") return 0.1
+  if (s === "working" || s === "busy" || s === "running") return 0.08
+  if (s === "completed" || s === "done") return 0.08
+  return 0.04
+}
+
+// The background the pill's label is actually drawn on: the state colour at
+// STATUS_PILL_ALPHA over the card's tint over the surface. The test measures the
+// label against exactly this, not against the bare surface.
+function statusLabelBackground(status, palette) {
+  var colour = statusColor(status, palette)
+  var card = fadeToward(colour, palette.surface, 1 - statusCardAlpha(status))
+  return fadeToward(colour, card, 1 - STATUS_PILL_ALPHA)
+}
+
+// The words on a pill. The state colour carries the state on the pill's fill and
+// border; a finished run's words are the theme foreground, the one value that is
+// measured against that composite. The dim grey set as its own label measured
+// 2.99:1 on nord and 3.15:1 on saule, which is the finding this split answers.
+function statusLabelColor(status, palette) {
+  var s = String(status || "").toLowerCase()
+  if (s === "completed" || s === "done") return palette.foreground
+  return statusColor(status, palette)
+}
+
+// A shape per state, on the pill next to its words: on a theme whose roles
+// collide (saule sets yellow == accent) two states share a colour, so the mark
+// and the word are what tell them apart. idle and unknown resolve to the same
+// colour everywhere, so they need different shapes as well as different words.
+function statusMark(status) {
+  var s = String(status || "").toLowerCase()
+  if (s === "completed" || s === "done") return "✓"
+  if (s === "working" || s === "busy" || s === "running") return "●"
+  if (s === "waiting" || s === "prompt" || s === "input") return "?"
+  if (s === "error" || s === "failed") return "!"
+  if (s === "idle") return "·"
+  return "○"
+}
+
+// The bar badge has room for a count and nothing else, so a state that is
+// waiting on a human carries a mark of its own. Colours alone cannot do it: on
+// a theme whose warning role equals its accent (saule) the count would read as
+// "working".
+function barBadgeText(summary) {
+  var s = summary || {}
+  var waiting = Number(s.waiting) || 0
+  var working = Number(s.working) || 0
+  var total = Number(s.total) || 0
+  var count = waiting > 0 ? waiting : (working > 0 ? working : total)
+  return count + (waiting > 0 ? "?" : "")
+}
+
+// The bar badge has room for a count and nothing else, so a state that is
+// waiting on a human carries a mark of its own. Colours alone cannot do it: on
+// a theme whose warning role equals its accent (saule) the count would read as
+// "working".
+function barBadgeText(summary) {
+  var s = summary || {}
+  var waiting = Number(s.waiting) || 0
+  var working = Number(s.working) || 0
+  var total = Number(s.total) || 0
+  var count = waiting > 0 ? waiting : (working > 0 ? working : total)
+  return count + (waiting > 0 ? "?" : "")
+}
+
 function statusColor(status, palette) {
   var s = String(status || "").toLowerCase()
   if (s === "completed" || s === "done") {
@@ -74,7 +150,7 @@ function statusColor(status, palette) {
 
 function statusBadgeText(status, waitingKind) {
   var s = String(status || "").toLowerCase()
-  if (s === "completed" || s === "done") return "DONE ✓"
+  if (s === "completed" || s === "done") return "DONE"
   if (s === "working") return "ACTIVE"
   if (s === "waiting") {
     // Waiting on an approval is not the same affordance as a question.

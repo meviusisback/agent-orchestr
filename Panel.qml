@@ -448,7 +448,9 @@ Panel {
         spacing: Style.space(2)
 
         Text {
-          text: String(root.summary.waiting > 0 ? root.summary.waiting : (root.summary.working > 0 ? root.summary.working : root.summary.total))
+          // The waiting mark rides on the count: a theme whose warning role
+          // equals its accent (saule) would otherwise make a prompt look active.
+          text: Model.barBadgeText(root.summary)
           textFormat: Text.PlainText
           font.family: root.fontFamily
           font.pixelSize: Style.space(8)
@@ -664,7 +666,9 @@ Panel {
               font.weight: root.selectedFilter === modelData.id ? Font.DemiBold : Font.Normal
               color: {
                 if (root.selectedFilter !== modelData.id) return root.foreground
-                if (modelData.id === "completed") return root.completedColour
+                // Same split as the status pill: the Done tab's fill and border
+                // carry the state colour, its words stay in the foreground.
+                if (modelData.id === "completed") return root.foreground
                 if (modelData.id === "waiting") return root.warning
                 return root.accent
               }
@@ -703,10 +707,10 @@ Panel {
             color: {
               if (cardMouseArea.containsPress) return root.track
               if (cardMouseArea.containsMouse) return root.alpha(root.foreground, 0.1)
-              if (modelData.status === "working") return root.alpha(root.accent, 0.08)
-              if (modelData.status === "completed" || modelData.status === "done") return root.alpha(root.completedColour, 0.08)
-              if (modelData.status === "waiting") return root.alpha(root.warning, 0.1)
-              return root.alpha(root.foreground, 0.04)
+              if (modelData.status === "working") return root.alpha(root.accent, Model.statusCardAlpha("working"))
+              if (modelData.status === "completed" || modelData.status === "done") return root.alpha(root.completedColour, Model.statusCardAlpha("completed"))
+              if (modelData.status === "waiting") return root.alpha(root.warning, Model.statusCardAlpha("waiting"))
+              return root.alpha(root.foreground, Model.statusCardAlpha("idle"))
             }
             border.width: (modelData.status === "working" || modelData.status === "waiting" || modelData.status === "completed" || modelData.status === "done") ? 1.5 : 1
             border.color: {
@@ -842,7 +846,7 @@ Panel {
                   implicitWidth: statusPillRow.implicitWidth + Style.space(8)
                   implicitHeight: Style.space(18)
                   radius: Style.space(9)
-                  color: root.alpha(Model.statusColor(modelData.status, root), 0.2)
+                  color: root.alpha(Model.statusColor(modelData.status, root), Model.statusPillAlpha())
                   border.width: 1
                   border.color: Model.statusColor(modelData.status, root)
 
@@ -851,11 +855,15 @@ Panel {
                     anchors.centerIn: parent
                     spacing: Style.space(4)
 
-                    Rectangle {
-                      visible: modelData.status !== "completed" && modelData.status !== "done"
-                      width: Style.space(5)
-                      height: Style.space(5)
-                      radius: Style.space(3)
+                    Text {
+                      // Shape per state, next to the words: on a theme whose
+                      // roles collide two states share a colour, and this mark
+                      // is what still separates them.
+                      text: Model.statusMark(modelData.status)
+                      textFormat: Text.PlainText
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(8)
+                      font.bold: true
                       color: Model.statusColor(modelData.status, root)
                       opacity: modelData.status === "working" ? root.pulseOpacity : 1.0
                     }
@@ -866,7 +874,7 @@ Panel {
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(9)
                       font.bold: true
-                      color: Model.statusColor(modelData.status, root)
+                      color: Model.statusLabelColor(modelData.status, root)
                     }
                   }
                 }

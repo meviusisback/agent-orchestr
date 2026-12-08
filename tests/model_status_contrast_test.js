@@ -1,40 +1,31 @@
-// Status colours must separate the states and stay readable on every installed
-// theme. Run by tests/test_model_status_colours.py (node), in the guest like
-// every other test.
+// Status colours and status cues, pinned per installed theme. Run by
+// tests/test_model_status_colours.py (node), in the guest like every other test.
 //
-// The failure this file pins: a completed run rendered as the same grey as an
-// idle one — the theme's muted role against Qt.darker(foreground, 1.8) gave two
-// values three hex steps apart on the active theme, two states one grey, and
-// 3.19:1 on top of it. So the checks are floors with numbers, not inequalities:
+// Three things this file holds down:
 //
-//   * completed and idle must sit at least DELTA_E_FLOOR apart perceptually
-//     (CIE76). The hue table this plugin used to carry treated dE 9.1 as a
-//     collision, so 10 is the smallest distance it already called "different";
-//   * the completed colour must clear CONTRAST_FLOOR (4.5:1, WCAG 1.4.3 body
-//     text) against the resolved background of the theme it is drawn on;
-//   * idle is the undimmed baseline, so it must resolve to the foreground and
-//     read brighter than completed, never sideways.
+//   * the finished pill's words clear 4.5:1 against the background they are
+//     actually drawn on — the composited one (pill fill over card tint over the
+//     theme surface), not the bare surface. Measuring the state colour against
+//     the bare surface read 4.60:1 while the words sat at 2.99:1 on nord and
+//     3.15:1 on saule, which is the finding this round answers;
+//   * finished and idle stay at least DELTA_E_FLOOR apart in colour (CIE76; the
+//     hue table this plugin used to carry treated dE 9.1 as a collision, so 10
+//     is the smallest distance it already called "different");
+//   * every state carries a non-colour cue (a shape and a word on the pill, a
+//     mark on the bar badge), so a theme whose roles collide — saule sets
+//     yellow == accent, shell defaults set accent == foreground — still tells
+//     its states apart. A cue that disappears fails here.
 //
-// Every theme palette is a real one: the shell's own defaults from its Color.qml
-// plus every installed theme's colors.toml. Nothing here is a chrome literal —
-// a palette read from disk is the input the assertion needs.
+// Every palette is a real one: the shell's own defaults from its Color.qml plus
+// every installed theme's colors.toml. Nothing here is a chrome literal.
 
 const assert = require("assert")
 const fs = require("fs")
 const path = require("path")
 const os = require("os")
 
-const DELTA_E_FLOOR = 10
 const CONTRAST_FLOOR = 4.5
-
-// The pill text sits on a card, and the card is the resolved colour tinted over
-// the panel background (alpha 0.08 in Panel.qml), so the real ratio is a few
-// percent lower than the one against the bare panel. Card-level 4.5:1 cannot
-// coexist with the dE floor on the tightest themes — catppuccin-latte (7.06:1 of
-// foreground headroom) and rose-pine (6.66:1) cannot carry a grey that is both
-// 10 dE from idle and 4.5:1 on a tint of itself — so the card keeps a lower
-// regression floor and prints its numbers instead of failing the round.
-const CARD_FLOOR = 3.9
+const DELTA_E_FLOOR = 10
 
 const ROOT = path.join(__dirname, "..")
 const SHELL_COLOR = "/usr/share/omarchy/shell/Commons/Color.qml"
@@ -43,10 +34,14 @@ const THEME_ROOTS = [
   path.join(os.homedir(), ".config", "omarchy", "themes")
 ]
 
-// statusColor only reaches for Qt.rgba, and QML's Qt object does not exist here.
+const STATES = ["idle", "working", "waiting", "completed", "error", "unknown"]
+
+// statusColor and friends only reach for Qt.rgba; QML's Qt object does not exist
+// here.
 const Qt = { rgba: (r, g, b, a) => ({ r, g, b, a }) }
 const model = new Function("Qt", fs.readFileSync(path.join(ROOT, "Model.js"), "utf8")
-  + "; return { statusColor }; ")(Qt)
+  + "; return { statusColor, statusLabelColor, statusLabelBackground, statusCardAlpha,"
+  + " statusPillAlpha, statusBadgeText, statusMark, barBadgeText }; ")(Qt)
 
 function hexToColour(hex) {
   const n = parseInt(String(hex).replace("#", ""), 16)
@@ -58,17 +53,15 @@ function colourToHex(c) {
   return "#" + to(c.r) + to(c.g) + to(c.b)
 }
 
-function toTint(colour, surface, alpha) {
-  return {
-    r: surface.r + (colour.r - surface.r) * alpha,
-    g: surface.g + (colour.g - surface.g) * alpha,
-    b: surface.b + (colour.b - surface.b) * alpha,
-    a: 1
-  }
-}
-
 function channelLinear(c) {
   return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+function contrast(a, b) {
+  const lum = (c) => 0.2126 * channelLinear(c.r) + 0.7152 * channelLinear(c.g) + 0.0722 * channelLinear(c.b)
+  const la = lum(a)
+  const lb = lum(b)
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
 }
 
 // CIE76 dE: sRGB -> XYZ (D65) -> Lab, then a plain Euclidean distance.
@@ -90,6 +83,10 @@ function deltaE76(a, b) {
   const l1 = lab(a)
   const l2 = lab(b)
   return Math.sqrt(Math.pow(l1[0] - l2[0], 2) + Math.pow(l1[1] - l2[1], 2) + Math.pow(l1[2] - l2[2], 2))
+}
+
+function sameColour(a, b) {
+  return colourToHex(a) === colourToHex(b)
 }
 
 function readKeys(file, keys) {
@@ -150,6 +147,48 @@ function loadThemes() {
   return themes
 }
 
+function rolesFor(palette) {
+  return {
+    foreground: hexToColour(palette.foreground),
+    background: hexToColour(palette.background),
+    accent: hexToColour(palette.accent),
+    urgent: hexToColour(palette.urgent),
+    warning: hexToColour(palette.warning),
+    surface: hexToColour(palette.background)
+  }
+}
+
+// -- the cues ---------------------------------------------------------------
+// A disappearing cue has to fail here, so this is asserted before any theme is
+// looked at: every state needs its own shape and its own word.
+const marks = {}
+const words = {}
+for (const state of STATES) {
+  marks[state] = model.statusMark(state)
+  words[state] = model.statusBadgeText(state, "")
+}
+const cueFailures = []
+for (let i = 0; i < STATES.length; i++) {
+  for (let j = i + 1; j < STATES.length; j++) {
+    const a = STATES[i]
+    const b = STATES[j]
+    if (marks[a] === marks[b]) cueFailures.push("states " + a + " and " + b + " share the shape '" + marks[a] + "'")
+    if (words[a] === words[b]) cueFailures.push("states " + a + " and " + b + " share the word '" + words[a] + "'")
+  }
+}
+
+// The bar has space for a count only, so the waiting mark is its cue. Without
+// it, a theme whose warning role equals its accent shows a prompt as active.
+const workingBadge = model.barBadgeText({ total: 3, working: 2, waiting: 0 })
+const waitingBadge = model.barBadgeText({ total: 3, working: 2, waiting: 1 })
+if (workingBadge === waitingBadge) {
+  cueFailures.push("bar badge shows '" + workingBadge + "' for both working and waiting")
+}
+if (waitingBadge.indexOf("?") < 0) {
+  cueFailures.push("bar badge lost its waiting mark: '" + waitingBadge + "'")
+}
+
+// -- the themes -------------------------------------------------------------
 const themes = loadThemes()
 if (themes.length === 0) {
   console.error("no theme palettes found: looked in " + [SHELL_COLOR].concat(THEME_ROOTS).join(", "))
@@ -159,113 +198,103 @@ if (themes.length === 0) {
 const WIDTH = 24
 function pad(s, n) { s = String(s); return s + " ".repeat(Math.max(0, n - s.length)) }
 
-console.log(pad("theme", WIDTH) + pad("bg", 9) + pad("completed", 11) + pad("vs bg", 8)
-  + pad("vs card", 9) + pad("dE(idle)", 9) + "idle/bg")
+console.log(pad("theme", WIDTH) + pad("surface", 9) + pad("label on composite", 20)
+  + pad("on surface", 12) + pad("dE(done,idle)", 14) + "state collision -> cue")
 const failures = []
-const warnings = []
-let worst = { ratio: Infinity, delta: Infinity, card: Infinity }
+const collisions = []
+let worst = { label: Infinity, labelTheme: null, delta: Infinity, deltaTheme: null, surface: Infinity }
 
 for (const { name, palette } of themes) {
-  const foreground = hexToColour(palette.foreground)
-  const background = hexToColour(palette.background)
-  const roles = {
-    foreground: foreground,
-    background: background,
-    accent: hexToColour(palette.accent),
-    urgent: hexToColour(palette.urgent),
-    warning: hexToColour(palette.warning),
-    surface: background
-  }
+  const roles = rolesFor(palette)
 
   const completed = model.statusColor("completed", roles)
   const idle = model.statusColor("idle", roles)
+  const label = model.statusLabelColor("completed", roles)
+  const backdrop = model.statusLabelBackground("completed", roles)
 
-  // Model.js's own math is exercised through statusColor; the ratio is computed
-  // here independently so the assertion is not the implementation grading itself.
-  const contrast = (a, b) => {
-    const lum = (c) => 0.2126 * channelLinear(c.r) + 0.7152 * channelLinear(c.g) + 0.0722 * channelLinear(c.b)
-    const la = lum(a)
-    const lb = lum(b)
-    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
-  }
-  const completedRatio = contrast(completed, background)
-  const idleRatio = contrast(idle, background)
-  const cardRatio = contrast(completed, toTint(completed, background, 0.08))
+  const labelRatio = contrast(label, backdrop)
+  const surfaceRatio = contrast(label, roles.surface)
   const delta = deltaE76(completed, idle)
 
-  console.log(pad(name, WIDTH) + pad(colourToHex(background), 9) + pad(colourToHex(completed), 11)
-    + pad(completedRatio.toFixed(2), 8) + pad(cardRatio.toFixed(2), 9) + pad(delta.toFixed(2), 9)
-    + idleRatio.toFixed(2))
+  if (labelRatio < worst.label) { worst.label = labelRatio; worst.labelTheme = name }
+  if (surfaceRatio < worst.surface) worst.surface = surfaceRatio
+  if (delta < worst.delta) { worst.delta = delta; worst.deltaTheme = name }
 
-  worst.ratio = Math.min(worst.ratio, completedRatio)
-  worst.card = Math.min(worst.card, cardRatio)
-  worst.delta = Math.min(worst.delta, delta)
-
+  const notes = []
+  if (labelRatio < CONTRAST_FLOOR) {
+    failures.push(name + ": finished label " + colourToHex(label) + " is " + labelRatio.toFixed(2)
+      + ":1 on its composite " + colourToHex(backdrop) + " (floor " + CONTRAST_FLOOR + ":1)")
+  }
+  if (!sameColour(label, roles.foreground)) {
+    failures.push(name + ": finished label " + colourToHex(label) + " is not the theme foreground "
+      + colourToHex(roles.foreground))
+  }
+  if (!sameColour(idle, roles.foreground)) {
+    failures.push(name + ": idle " + colourToHex(idle) + " is not the undimmed foreground "
+      + colourToHex(roles.foreground))
+  }
   if (delta < DELTA_E_FLOOR) {
     failures.push(name + ": completed " + colourToHex(completed) + " is dE " + delta.toFixed(2)
       + " from idle " + colourToHex(idle) + " (floor " + DELTA_E_FLOOR + ")")
   }
-  if (completedRatio < CONTRAST_FLOOR) {
-    failures.push(name + ": completed " + colourToHex(completed) + " is " + completedRatio.toFixed(2)
-      + ":1 on " + colourToHex(background) + " (floor " + CONTRAST_FLOOR + ":1)")
-  }
-  if (cardRatio < CARD_FLOOR) {
-    failures.push(name + ": completed " + colourToHex(completed) + " is " + cardRatio.toFixed(2)
-      + ":1 on its card fill (floor " + CARD_FLOOR + ":1)")
-  }
-  if (colourToHex(idle) !== colourToHex(foreground)) {
-    failures.push(name + ": idle " + colourToHex(idle) + " is not the undimmed foreground "
-      + colourToHex(foreground))
-  }
-  if (idleRatio <= completedRatio) {
-    failures.push(name + ": idle is not brighter than completed (" + idleRatio.toFixed(2)
-      + ":1 vs " + completedRatio.toFixed(2) + ":1)")
-  }
 
-  // Requirement is that the states are told apart by colour alone. The pair this
-  // round fixed is asserted above; the rest of the matrix is reported, because a
-  // theme that defines two roles identically (kanagawa accent == foreground;
-  // saule/atlas-deco/cozy-ui yellow == accent) collides no matter what the
-  // plugin does with a palette role.
-  const states = {
+  // Every pair whose colours collide has to be told apart by the cue on the
+  // pill. This is the check a removed mark turns red.
+  const colours = {
     idle: idle,
-    completed: completed,
     working: roles.accent,
     waiting: roles.warning,
-    error: roles.urgent
+    completed: completed,
+    error: roles.urgent,
+    unknown: idle
   }
-  const names = Object.keys(states)
-  for (let i = 0; i < names.length; i++) {
-    for (let j = i + 1; j < names.length; j++) {
-      const d = deltaE76(states[names[i]], states[names[j]])
-      if (d < DELTA_E_FLOOR) {
-        warnings.push(name + ": " + names[i] + " " + colourToHex(states[names[i]])
-          + " vs " + names[j] + " " + colourToHex(states[names[j]]) + " is dE " + d.toFixed(2))
+  for (let i = 0; i < STATES.length; i++) {
+    for (let j = i + 1; j < STATES.length; j++) {
+      const a = STATES[i]
+      const b = STATES[j]
+      const d = deltaE76(colours[a], colours[b])
+      if (d >= DELTA_E_FLOOR) continue
+      const pairCue = marks[a] + " " + words[a] + " / " + marks[b] + " " + words[b]
+      if (marks[a] === marks[b] && words[a] === words[b]) {
+        failures.push(name + ": " + a + " and " + b + " share colour and cue (dE " + d.toFixed(2) + ")")
+      } else {
+        collisions.push(name + " " + a + "/" + b + " dE " + d.toFixed(2) + " -> " + pairCue)
+        notes.push(a + "/" + b + " dE " + d.toFixed(2))
       }
     }
   }
+
+  console.log(pad(name, WIDTH) + pad(colourToHex(roles.surface), 9)
+    + pad(labelRatio.toFixed(2) + ":1", 20) + pad(surfaceRatio.toFixed(2) + ":1", 12)
+    + pad(delta.toFixed(2), 14) + (notes.length ? notes.join(", ") : "none"))
 }
 
 console.log("")
 console.log("themes checked: " + themes.length
-  + " | worst completed-on-background: " + worst.ratio.toFixed(2) + ":1"
-  + " | worst completed-on-card: " + worst.card.toFixed(2) + ":1"
-  + " | worst dE(completed,idle): " + worst.delta.toFixed(2))
+  + " | worst label on composite: " + worst.label.toFixed(2) + ":1 (" + worst.labelTheme + ")"
+  + " | worst label on surface: " + worst.surface.toFixed(2) + ":1"
+  + " | worst dE(done,idle): " + worst.delta.toFixed(2) + " (" + worst.deltaTheme + ")")
 
-if (warnings.length) {
+if (collisions.length) {
   console.log("")
-  console.log("WARNING — theme roles that resolve too close to each other (reported, not asserted):")
-  for (const w of warnings) console.log("  " + w)
+  console.log("state pairs whose colours collide, and the cue that separates each:")
+  for (const c of collisions) console.log("  " + c)
 }
 
-if (failures.length) {
+if (cueFailures.length) {
   console.log("")
-  console.error("FAILED on " + failures.length + " theme check(s):")
+  console.error("FAILED cue checks:")
+  for (const f of cueFailures) console.error("  " + f)
+}
+
+if (failures.length || cueFailures.length) {
+  console.log("")
+  console.error("FAILED on " + (failures.length + cueFailures.length) + " check(s):")
   for (const f of failures) console.error("  " + f)
   process.exit(1)
 }
 
-assert.ok(worst.ratio >= CONTRAST_FLOOR, "completed contrast floor")
+assert.ok(worst.label >= CONTRAST_FLOOR, "label contrast floor")
 assert.ok(worst.delta >= DELTA_E_FLOOR, "state separation floor")
 console.log("")
 console.log("status colours separate and readable on every installed theme")
