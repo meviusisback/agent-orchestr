@@ -23,10 +23,18 @@ Panel {
   readonly property color dim: Qt.darker(foreground, 1.6)
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color accent: Commons.Color.accent
-  // Roles, never literals: a waiting agent is a real caution, a finished one is
-  // secondary (the palette has no success role).
+  // Roles, never literals: a waiting agent is a real caution, a failure urgent.
   readonly property color warning: Commons.Color.warning
   readonly property color muted: Commons.Color.muted
+  // The surface a status colour is read against. Opaque on purpose: the theme's
+  // background is the only "resolved background" that exists when a popup is
+  // translucent over a wallpaper, so the dimmed DONE colour is solved for
+  // contrast against it (Model.statusColor).
+  readonly property color surface: Commons.Color.background
+  // The resolved "finished" colour for the tab, card and pill that are not part
+  // of the status pill: Model solves the dimmest foreground that still clears
+  // its contrast floor on this theme, so a done state is never a second grey.
+  readonly property color completedColour: Model.statusColor("completed", root)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color track: Style.selectedFillFor(foreground, Commons.Color.accent)
 
@@ -635,14 +643,14 @@ Panel {
             radius: Style.space(13)
             color: {
               if (root.selectedFilter !== modelData.id) return root.alpha(root.foreground, 0.06)
-              if (modelData.id === "completed") return root.alpha(root.muted, 0.2)
+              if (modelData.id === "completed") return root.alpha(root.completedColour, 0.2)
               if (modelData.id === "waiting") return root.alpha(root.warning, 0.2)
               return root.alpha(root.accent, 0.2)
             }
             border.width: 1
             border.color: {
               if (root.selectedFilter !== modelData.id) return "transparent"
-              if (modelData.id === "completed") return root.muted
+              if (modelData.id === "completed") return root.completedColour
               if (modelData.id === "waiting") return root.warning
               return root.accent
             }
@@ -656,7 +664,7 @@ Panel {
               font.weight: root.selectedFilter === modelData.id ? Font.DemiBold : Font.Normal
               color: {
                 if (root.selectedFilter !== modelData.id) return root.foreground
-                if (modelData.id === "completed") return root.muted
+                if (modelData.id === "completed") return root.completedColour
                 if (modelData.id === "waiting") return root.warning
                 return root.accent
               }
@@ -696,14 +704,14 @@ Panel {
               if (cardMouseArea.containsPress) return root.track
               if (cardMouseArea.containsMouse) return root.alpha(root.foreground, 0.1)
               if (modelData.status === "working") return root.alpha(root.accent, 0.08)
-              if (modelData.status === "completed" || modelData.status === "done") return root.alpha(root.muted, 0.08)
+              if (modelData.status === "completed" || modelData.status === "done") return root.alpha(root.completedColour, 0.08)
               if (modelData.status === "waiting") return root.alpha(root.warning, 0.1)
               return root.alpha(root.foreground, 0.04)
             }
             border.width: (modelData.status === "working" || modelData.status === "waiting" || modelData.status === "completed" || modelData.status === "done") ? 1.5 : 1
             border.color: {
               if (modelData.status === "working") return root.alpha(root.accent, root.pulseOpacity * 0.8)
-              if (modelData.status === "completed" || modelData.status === "done") return root.alpha(root.muted, 0.6)
+              if (modelData.status === "completed" || modelData.status === "done") return root.alpha(root.completedColour, 0.6)
               if (modelData.status === "waiting") return root.alpha(root.warning, root.pulseOpacity * 0.8)
               if (modelData.focused) return root.alpha(root.foreground, 0.3)
               return root.alpha(root.foreground, 0.08)

@@ -1,13 +1,60 @@
 // Model.js - Helper functions for Agent Orchestrator QML UI.
 
-// Status is meaning, so it takes palette roles from the caller (the panel passes
-// itself, so bar.foreground and bar.urgent still win): a finished run reads as
-// muted secondary — the palette has no success role — a waiting one as the
-// theme's warning, a failure as urgent.
+// Status is meaning, so every colour here is a palette role from the caller: the
+// theme's warning/urgent/accent, the undimmed foreground for the idle baseline,
+// and — for a finished run — the dimmest foreground that still clears
+// STATUS_DIM_TARGET against the surface it is drawn on. No literal lives here.
+
+// WCAG 1.4.3 asks 4.5:1 of body text; the extra 0.1 is margin for the 8-bit
+// rounding of the resolved colour. The target is the *floor*: a finished state
+// may never sit below it, so the fade is solved per theme instead of being a
+// fixed alpha — the same alpha that keeps 4.5:1 on a dark theme drops to ~3.9:1
+// on catppuccin-latte and rose-pine, whose foreground only starts at 7.1-7.5:1.
+var STATUS_DIM_TARGET = 4.6
+
+function channelLuminance(c) {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+function relativeLuminance(c) {
+  return 0.2126 * channelLuminance(c.r) + 0.7152 * channelLuminance(c.g) + 0.0722 * channelLuminance(c.b)
+}
+
+function contrastRatio(a, b) {
+  var la = relativeLuminance(a)
+  var lb = relativeLuminance(b)
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+}
+
+// `amount` 0 keeps the colour, 1 lands on the surface.
+function fadeToward(colour, surface, amount) {
+  return {
+    r: colour.r + (surface.r - colour.r) * amount,
+    g: colour.g + (surface.g - colour.g) * amount,
+    b: colour.b + (surface.b - colour.b) * amount
+  }
+}
+
+// The dimmest fade of `foreground` toward `surface` that still clears `target`.
+// Contrast falls as `amount` rises, so the largest feasible fade is the boundary
+// found here; returning a solid colour keeps every alpha a caller derives from
+// it (pill fill, card fill, card border) meaningful.
+function dimmestToContrast(foreground, surface, target) {
+  var lo = 0
+  var hi = 1
+  for (var i = 0; i < 40; i++) {
+    var mid = (lo + hi) / 2
+    if (contrastRatio(fadeToward(foreground, surface, mid), surface) >= target) lo = mid
+    else hi = mid
+  }
+  return fadeToward(foreground, surface, lo)
+}
+
 function statusColor(status, palette) {
   var s = String(status || "").toLowerCase()
   if (s === "completed" || s === "done") {
-    return palette.muted
+    var dim = dimmestToContrast(palette.foreground, palette.surface, STATUS_DIM_TARGET)
+    return Qt.rgba(dim.r, dim.g, dim.b, 1)
   }
   if (s === "working" || s === "busy" || s === "running") {
     return palette.accent
@@ -18,7 +65,11 @@ function statusColor(status, palette) {
   if (s === "error" || s === "failed") {
     return palette.urgent
   }
-  return Qt.darker(palette.foreground, 1.8)
+  // Idle is the undimmed baseline, not another dimmed state: a run that is doing
+  // nothing is the reference every other state is read against. Dimming it made
+  // it collide with the finished grey, which is the bug this mapping exists to
+  // keep out.
+  return palette.foreground
 }
 
 function statusBadgeText(status, waitingKind) {
