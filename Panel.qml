@@ -19,8 +19,15 @@ Panel {
   implicitWidth: root.barShowsText ? Math.max(dataButton.implicitWidth, Style.space(130)) : Style.bar.iconSlot
   implicitHeight: Style.bar.iconSlot
 
+  // Panel text keeps the theme foreground: the popup draws on its own card
+  // surface, not on the bar. The bar slot draws with the base Panel's
+  // `barForeground` instead — the shell's contrast-aware colour for what is
+  // behind the bar, and the colour every stock widget takes — because the theme
+  // foreground can be light-on-light on a light bar and vanish there.
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.6)
+  // The same dim step, taken from the bar's colour rather than the theme's.
+  readonly property color barDim: Qt.darker(barForeground, 1.6)
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color accent: Commons.Color.accent
   // Roles, never literals: a waiting agent is a real caution, a failure urgent.
@@ -440,7 +447,7 @@ Panel {
       implicitWidth: badgeInnerRow.implicitWidth + Style.space(6)
       implicitHeight: Style.space(13)
       radius: Style.space(7)
-      color: root.summary.waiting > 0 ? root.warning : (root.summary.working > 0 ? root.accent : root.alpha(root.foreground, 0.2))
+      color: root.summary.waiting > 0 ? root.warning : (root.summary.working > 0 ? root.accent : root.alpha(root.barForeground, 0.2))
 
       RowLayout {
         id: badgeInnerRow
@@ -455,7 +462,7 @@ Panel {
           font.family: root.fontFamily
           font.pixelSize: Style.space(8)
           font.bold: true
-          color: (root.summary.working > 0 || root.summary.waiting > 0) ? Commons.Color.background : root.foreground
+          color: (root.summary.working > 0 || root.summary.waiting > 0) ? Commons.Color.background : root.barForeground
         }
       }
     }
@@ -491,7 +498,7 @@ Panel {
         textFormat: Text.PlainText
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
-        color: root.summary.waiting > 0 ? root.warning : (root.summary.working > 0 ? root.accent : root.foreground)
+        color: root.summary.waiting > 0 ? root.warning : (root.summary.working > 0 ? root.accent : root.barForeground)
       }
 
       Text {
@@ -501,7 +508,7 @@ Panel {
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption || Style.space(11)
         font.weight: (root.summary.working > 0 || root.summary.waiting > 0) ? Font.DemiBold : Font.Normal
-        color: root.summary.waiting > 0 ? root.warning : (root.summary.working > 0 ? root.foreground : root.dim)
+        color: root.summary.waiting > 0 ? root.warning : (root.summary.working > 0 ? root.barForeground : root.barDim)
         elide: Text.ElideRight
         Layout.maximumWidth: Style.space(220)
       }
