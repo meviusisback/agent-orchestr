@@ -332,6 +332,41 @@ class TestOpenCodeStandaloneStatus(unittest.TestCase):
         self.assertEqual(card["model"], "deepseek-v4.1-flash")
         self.assertEqual(card["session_path"], "opencode://ses_busy")
 
+    # Panel.qml renders card["model"] in its model chip unconditionally
+    # (Panel.qml:830-844); privacyHidePrompts gates title/detail, not the chip,
+    # so the card value below is exactly what reaches the panel.
+    def test_model_control_bytes_are_cleaned_in_the_card(self):
+        hostile = "deep\u001b[31mseek\u0000-v4\u0007"
+        cards = self._scan(["opencode"], "S", [
+            _row("ses_ctl", self.CWD, self.now, title="Fix the bug",
+                 model=json.dumps({"id": hostile}),
+                 time_busy=self.now, time_idle=self.now - 60000),
+        ])
+        self.assertEqual(self._opencode_cards(cards)[0]["model"],
+                         "deepseek -v4")
+
+    def test_huge_key_shaped_model_is_capped_in_the_card(self):
+        # A JWT-shaped bearer key: redaction shortens its tail but the 100,000
+        # character header is untouched without the display cap.
+        token = "eyJ" + "a" * 100000 + "." + "b" * 12 + "." + "c" * 12
+        cards = self._scan(["opencode"], "S", [
+            _row("ses_jwt", self.CWD, self.now, title="Fix the bug",
+                 model=json.dumps({"id": token}),
+                 time_busy=self.now, time_idle=self.now - 60000),
+        ])
+        model = self._opencode_cards(cards)[0]["model"]
+        self.assertLessEqual(len(model), 80)
+        self.assertNotIn(token, model)
+
+    def test_huge_model_id_is_capped_in_the_card(self):
+        huge_id = "vendor/" + "m" * 100000
+        cards = self._scan(["opencode"], "S", [
+            _row("ses_huge", self.CWD, self.now, title="Fix the bug",
+                 model=json.dumps({"id": huge_id}),
+                 time_busy=self.now, time_idle=self.now - 60000),
+        ])
+        self.assertEqual(len(self._opencode_cards(cards)[0]["model"]), 80)
+
     def test_idle_session_makes_the_card_idle(self):
         cards = self._scan(["opencode"], "S", [
             _row("ses_idle", self.CWD, self.now - 3600000, title="Read the docs",

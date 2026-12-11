@@ -3075,6 +3075,7 @@ OPENCODE_MATCH_SLACK_MS = 5_000
 OPENCODE_COMPLETED_WINDOW_MS = 30 * 60 * 1000
 OPENCODE_SESSION_LIMIT = 8
 OPENCODE_MAX_SESSION_LIMIT = 32
+OPENCODE_MODEL_MAX_CHARS = 80  # display cap for the card's model chip
 
 OPENCODE_SESSION_COLUMNS = (
     "id", "parent_id", "directory", "title", "model", "permission",
@@ -3348,7 +3349,8 @@ def _opencode_model_name(row: Dict[str, Any]) -> str:
             model_id = ""
     elif isinstance(parsed, str):
         model_id = parsed
-    return redact_secrets(clean_model_name(model_id)) if model_id else ""
+    return (clean_user_prompt(clean_model_name(model_id))[:OPENCODE_MODEL_MAX_CHARS]
+            if model_id else "")
 
 
 def extract_opencode_task_from_session(
