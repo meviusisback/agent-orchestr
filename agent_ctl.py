@@ -3066,7 +3066,8 @@ def _agent_sessions_dir(agent_type: str) -> Optional[str]:
 # OpenCode keeps its session state in one SQLite database under its own data
 # root. The live TUI owns that DB and its WAL, so the collector only ever
 # reads: descriptor opened O_NOFOLLOW, connected through /proc/self/fd, with
-# PRAGMA query_only. Nothing here writes the DB or its -wal/-shm sidecars.
+# PRAGMA query_only. The reader never writes the DB, but SQLite's read-only WAL
+# connection can create the DB's -wal/-shm sidecars if they are missing.
 OPENCODE_DB_PATH = os.path.expanduser("~/.local/share/opencode/opencode.db")
 OPENCODE_DB_TABLE = "session_v2"
 # A session row belongs to a process only when it was touched no earlier than
@@ -3122,7 +3123,9 @@ def _opencode_open_db_fd(db_path: str) -> Optional[int]:
     planted at the path would otherwise block sqlite3.connect() forever. A
     symlink, a non-regular file, a hard-linked file, a file not owned by this
     uid, or a group/world-writable file is refused. The connection then uses
-    /proc/self/fd/<fd>, so SQLite reads the inode that was validated.
+    /proc/self/fd/<fd>, so SQLite reads the inode that was validated. The
+    connection only reads rows, but SQLite's read-only WAL connection may
+    create the DB's -wal/-shm sidecars if they are absent.
     """
     real = _opencode_confined_db_path(db_path)
     if real is None:
