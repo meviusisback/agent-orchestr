@@ -3034,6 +3034,139 @@ def _agent_sessions_dir(agent_type: str) -> Optional[str]:
     return None
 
 
+# OpenCode keeps its session state in one SQLite database under its own data
+# root. The live TUI owns that DB and its WAL, so the collector only ever
+# reads: descriptor opened O_NOFOLLOW, connected through /proc/self/fd, with
+# PRAGMA query_only. Nothing here writes the DB or its -wal/-shm sidecars.
+OPENCODE_DB_PATH = os.path.expanduser("~/.local/share/opencode/opencode.db")
+OPENCODE_DB_TABLE = "session_v2"
+# A session row belongs to a process only when it was touched no earlier than
+# that process started, with a little slack for clock granularity.
+OPENCODE_MATCH_SLACK_MS = 5_000
+OPENCODE_COMPLETED_WINDOW_MS = 30 * 60 * 1000
+OPENCODE_SESSION_LIMIT = 8
+OPENCODE_MAX_SESSION_LIMIT = 32
+
+OPENCODE_SESSION_COLUMNS = (
+    "id", "parent_id", "directory", "title", "model", "permission",
+    "time_busy", "time_idle", "idle_outcome", "time_suspended",
+    "time_updated",
+)
+
+
+def opencode_session_ref(session_id: str) -> str:
+    """Stable card/session key for one OpenCode session row."""
+    return f"opencode://{session_id}"
+
+
+def _opencode_open_db_fd(db_path: str) -> Optional[int]:
+    """Open OpenCode's DB read-only and return a verified descriptor.
+
+    Validating a name and then reopening it is a swap window: a same-uid
+    writer can replace the file between the check and the read. Open once
+    with O_NOFOLLOW|O_NONBLOCK and check that same inode with fstat.
+    O_NONBLOCK is load-bearing: a FIFO planted at the path would otherwise
+    block sqlite3.connect() forever. A symlink, a non-regular file, a file
+    owned by another unprivileged user, or a group/world-writable file is
+    refused. The connection then uses /proc/self/fd/<fd>, so SQLite reads the
+    inode that was validated (and derives the live -wal/-shm from its
+    realpath, which is why the WAL is visible without writing it).
+    """
+    try:
+        fd = os.open(db_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, ValueError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+        if st.st_uid not in (os.getuid(), 0):
+            raise OSError("untrusted owner")
+        if st.st_mode & 0o022:
+            raise OSError("writable by group or other")
+        return fd
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
+def read_opencode_session_rows(
+    directory: str,
+    db_path: Optional[str] = None,
+    min_updated_ms: Optional[int] = None,
+    limit: int = OPENCODE_SESSION_LIMIT,
+) -> List[Dict[str, Any]]:
+    """Newest-first `session_v2` rows for one working directory.
+
+    Child sessions (non-null `parent_id`) are work items inside a parent
+    session, never a card of their own, so they are filtered in SQL and again
+    while reading. Rows older than `min_updated_ms` are excluded; that cutoff
+    is how a session gets attached to the process that started it. Any
+    failure -- missing, unreadable, non-SQLite, missing table/column, locked
+    past the timeout -- yields no rows: the caller falls back to the process
+    heuristic rather than crashing the collector.
+    """
+    if not directory or not isinstance(directory, str):
+        return []
+    try:
+        limit_n = int(limit)
+    except (TypeError, ValueError):
+        limit_n = OPENCODE_SESSION_LIMIT
+    limit_n = max(1, min(limit_n, OPENCODE_MAX_SESSION_LIMIT))
+    min_ts: Optional[int] = None
+    if min_updated_ms is not None:
+        try:
+            min_ts = int(min_updated_ms)
+        except (TypeError, ValueError):
+            min_ts = None
+
+    path = db_path if db_path is not None else OPENCODE_DB_PATH
+    fd = _opencode_open_db_fd(path)
+    if fd is None:
+        return []
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(f"file:/proc/self/fd/{fd}?mode=ro", uri=True, timeout=0.5)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("PRAGMA query_only = ON;")
+        cur.execute("PRAGMA busy_timeout = 300;")
+        # A crafted DB owns its schema: refuse attacker-defined views/triggers.
+        cur.execute("PRAGMA trusted_schema = OFF;")
+        sql = (
+            "SELECT %s FROM %s WHERE directory = ? AND parent_id IS NULL"
+            % (", ".join(OPENCODE_SESSION_COLUMNS), OPENCODE_DB_TABLE)
+        )
+        params: List[Any] = [directory]
+        if min_ts is not None:
+            sql += " AND time_updated >= ?"
+            params.append(min_ts)
+        # id is the tie-breaker so equal timestamps keep a stable order.
+        sql += " ORDER BY time_updated DESC, id DESC LIMIT ?"
+        params.append(limit_n)
+        rows: List[Dict[str, Any]] = []
+        for row in cur.execute(sql, params):
+            if row["parent_id"] is not None:
+                continue
+            rows.append({key: row[key] for key in row.keys()})
+        return rows
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _session_candidates_for_cwd(
     sessions_dir: str,
     cwd: str,
