@@ -3093,6 +3093,43 @@ def _opencode_open_db_fd(db_path: str) -> Optional[int]:
         return None
 
 
+def _opencode_query(
+    db_path: str, sql: str, params: Sequence[Any],
+) -> List[Dict[str, Any]]:
+    """Run one read-only query against OpenCode's DB; [] on any failure.
+
+    The connection uses the validated descriptor, never the name, so the file
+    cannot be swapped between validation and read. `query_only` refuses a
+    write even if a later change tries one.
+    """
+    fd = _opencode_open_db_fd(db_path)
+    if fd is None:
+        return []
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(f"file:/proc/self/fd/{fd}?mode=ro", uri=True, timeout=0.5)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("PRAGMA query_only = ON;")
+        cur.execute("PRAGMA busy_timeout = 300;")
+        # A crafted DB owns its schema: refuse attacker-defined views/triggers.
+        cur.execute("PRAGMA trusted_schema = OFF;")
+        return [{key: row[key] for key in row.keys()}
+                for row in cur.execute(sql, params)]
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def read_opencode_session_rows(
     directory: str,
     db_path: Optional[str] = None,
@@ -3123,48 +3160,167 @@ def read_opencode_session_rows(
         except (TypeError, ValueError):
             min_ts = None
 
-    path = db_path if db_path is not None else OPENCODE_DB_PATH
-    fd = _opencode_open_db_fd(path)
-    if fd is None:
-        return []
-    conn: Optional[sqlite3.Connection] = None
-    try:
-        conn = sqlite3.connect(f"file:/proc/self/fd/{fd}?mode=ro", uri=True, timeout=0.5)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        cur.execute("PRAGMA query_only = ON;")
-        cur.execute("PRAGMA busy_timeout = 300;")
-        # A crafted DB owns its schema: refuse attacker-defined views/triggers.
-        cur.execute("PRAGMA trusted_schema = OFF;")
-        sql = (
-            "SELECT %s FROM %s WHERE directory = ? AND parent_id IS NULL"
-            % (", ".join(OPENCODE_SESSION_COLUMNS), OPENCODE_DB_TABLE)
-        )
-        params: List[Any] = [directory]
-        if min_ts is not None:
-            sql += " AND time_updated >= ?"
-            params.append(min_ts)
-        # id is the tie-breaker so equal timestamps keep a stable order.
-        sql += " ORDER BY time_updated DESC, id DESC LIMIT ?"
-        params.append(limit_n)
-        rows: List[Dict[str, Any]] = []
-        for row in cur.execute(sql, params):
-            if row["parent_id"] is not None:
-                continue
-            rows.append({key: row[key] for key in row.keys()})
-        return rows
-    except (sqlite3.Error, OSError, ValueError):
-        return []
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+    sql = (
+        "SELECT %s FROM %s WHERE directory = ? AND parent_id IS NULL"
+        % (", ".join(OPENCODE_SESSION_COLUMNS), OPENCODE_DB_TABLE)
+    )
+    params: List[Any] = [directory]
+    if min_ts is not None:
+        sql += " AND time_updated >= ?"
+        params.append(min_ts)
+    # id is the tie-breaker so equal timestamps keep a stable order.
+    sql += " ORDER BY time_updated DESC, id DESC LIMIT ?"
+    params.append(limit_n)
+    rows = _opencode_query(
+        db_path if db_path is not None else OPENCODE_DB_PATH, sql, params)
+    return [row for row in rows if row.get("parent_id") is None]
+
+
+def read_opencode_session_by_id(
+    session_id: str, db_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """One parent session by id, or None. Child rows never resolve."""
+    if not session_id or not isinstance(session_id, str):
+        return None
+    sql = (
+        "SELECT %s FROM %s WHERE id = ? AND parent_id IS NULL LIMIT 1"
+        % (", ".join(OPENCODE_SESSION_COLUMNS), OPENCODE_DB_TABLE)
+    )
+    rows = _opencode_query(
+        db_path if db_path is not None else OPENCODE_DB_PATH, sql, [session_id])
+    return rows[0] if rows and rows[0].get("parent_id") is None else None
+
+
+def read_opencode_session_for_cwd(
+    directory: str,
+    db_path: Optional[str] = None,
+    min_updated_ms: Optional[int] = None,
+    claimed_sessions: Optional[Set[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Newest unclaimed parent session for a directory, or None."""
+    claimed = claimed_sessions if claimed_sessions is not None else set()
+    for row in read_opencode_session_rows(
+            directory, db_path=db_path, min_updated_ms=min_updated_ms):
+        session_id = row.get("id")
+        if not session_id:
+            continue
+        if opencode_session_ref(session_id) in claimed:
+            continue
+        return row
+    return None
+
+
+def _opencode_timestamp(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def opencode_status_from_row(
+    row: Dict[str, Any], now_ms: Optional[int] = None,
+) -> Tuple[str, str, bool]:
+    """Map one `session_v2` row to (status, detail, has_question).
+
+    First match wins, and only the session's own columns are inputs:
+
+    1. `permission` parses to a JSON **object** -> a pending ask is shown
+       (`waiting`, PROMPT). A normal session stores a JSON **array** of
+       allow/deny rules there, which is not an ask.
+    2. `time_suspended` is at least as new as the last busy/idle stamp -> the
+       session is parked (`idle`, "Session suspended").
+    3. `time_busy` is newer than `time_idle` (or no idle stamp exists) ->
+       (`working`, "Thinking…").
+    4. Otherwise the last turn's `idle_outcome` decides: `failed` within
+       30 minutes -> `error`; `succeeded` within 30 minutes -> `completed`;
+       `interrupted` -> idle with its detail; anything else (or an outcome
+       older than the window) -> idle, "Ready for prompt".
+    """
+    if not isinstance(row, dict):
+        return "idle", "Ready for prompt", False
+
+    permission = row.get("permission")
+    if isinstance(permission, str):
         try:
-            os.close(fd)
-        except OSError:
-            pass
+            parsed_permission = json.loads(permission)
+        except (TypeError, ValueError):
+            parsed_permission = None
+        if isinstance(parsed_permission, dict):
+            return "waiting", "Waiting for permission", True
+
+    busy = _opencode_timestamp(row.get("time_busy"))
+    idle = _opencode_timestamp(row.get("time_idle"))
+    suspended = _opencode_timestamp(row.get("time_suspended"))
+    if suspended is not None and suspended >= max(busy or 0, idle or 0):
+        return "idle", "Session suspended", False
+    if busy is not None and (idle is None or busy > idle):
+        return "working", "Thinking…", False
+    if idle is None:
+        return "idle", "Ready for prompt", False
+
+    if now_ms is None:
+        now = int(time.time() * 1000)
+    else:
+        now = _opencode_timestamp(now_ms) or int(time.time() * 1000)
+    recent = 0 <= now - idle <= OPENCODE_COMPLETED_WINDOW_MS
+    outcome = row.get("idle_outcome")
+    if outcome == "failed" and recent:
+        return "error", "Last turn failed", False
+    if outcome == "succeeded" and recent:
+        return "completed", "Task completed", False
+    if outcome == "interrupted":
+        return "idle", "Last turn interrupted", False
+    return "idle", "Ready for prompt", False
+
+
+def _opencode_model_name(row: Dict[str, Any]) -> str:
+    """Extract the display model id from the session's `model` JSON."""
+    raw = row.get("model")
+    if not isinstance(raw, str):
+        return ""
+    model_id = raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        for key in ("id", "modelID", "model"):
+            value = parsed.get(key)
+            if isinstance(value, str) and value.strip():
+                model_id = value
+                break
+        else:
+            model_id = ""
+    elif isinstance(parsed, str):
+        model_id = parsed
+    return redact_secrets(clean_model_name(model_id)) if model_id else ""
+
+
+def extract_opencode_task_from_session(
+    session_ref: str,
+    db_path: Optional[str] = None,
+    now: Optional[float] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
+    """Card enrichment for one OpenCode session ref.
+
+    Returns (title, detail_text, model_name, status_override, has_question),
+    the same shape as the other session extractors. The row is re-read by id
+    and must still be a parent session; a vanished or child row yields no
+    enrichment so the card falls back to the process heuristic.
+    """
+    prefix = "opencode://"
+    if not isinstance(session_ref, str) or not session_ref.startswith(prefix):
+        return None, None, None, None, False
+    row = read_opencode_session_by_id(session_ref[len(prefix):], db_path=db_path)
+    if not row:
+        return None, None, None, None, False
+    title = row.get("title")
+    user_goal = (clean_user_prompt(title)
+                 if isinstance(title, str) and title.strip() else None)
+    now_ms = None
+    if isinstance(now, (int, float)) and not isinstance(now, bool):
+        now_ms = int(float(now) * 1000)
+    status, detail, has_question = opencode_status_from_row(row, now_ms=now_ms)
+    return user_goal, detail, _opencode_model_name(row), status, has_question
 
 
 def _session_candidates_for_cwd(
@@ -3206,6 +3362,18 @@ def _session_candidates_for_cwd(
 
 def find_session_for_process(agent_type: str, pid: int, cwd: str, claimed_sessions: Set[str], argv: Optional[List[str]] = None, ancestor_uids: Optional[Sequence[int]] = None) -> Optional[str]:
     """Find active or recent session file strictly belonging to this specific process."""
+    if agent_type == "opencode":
+        # OpenCode has no transcript path to open: its session lives in its
+        # own DB. Attach the newest parent session for this cwd that was
+        # touched at/after the process started; that cutoff keeps a session
+        # from an earlier TUI in the same directory from being borrowed.
+        p_start = get_process_start_time(pid)
+        min_updated_ms = (
+            int(p_start * 1000) - OPENCODE_MATCH_SLACK_MS if p_start > 0 else None)
+        row = read_opencode_session_for_cwd(
+            cwd, min_updated_ms=min_updated_ms, claimed_sessions=claimed_sessions)
+        return opencode_session_ref(row["id"]) if row and row.get("id") else None
+
     if agent_type == "grok":
         # 1. The live roster is authoritative: it is keyed by the session's own
         #    pid, so concurrent sessions in one cwd stay distinct, and its cwd is
@@ -7677,6 +7845,8 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                             user_goal, detail_text, model_name, status_override, has_question = extract_pi_task_from_session(session_path)
                     elif agent_type == "grok":
                         user_goal, detail_text, model_name, status_override, has_question = extract_grok_task_from_session(session_path)
+                    elif agent_type == "opencode":
+                        user_goal, detail_text, model_name, status_override, has_question = extract_opencode_task_from_session(session_path)
                     elif agent_type == "hermes":
                         p_st = get_process_start_time(pid)
                         user_goal, model_name, _, _, detail_text, status_override, has_question = extract_hermes_session_info(
@@ -7685,8 +7855,11 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                 else:
                     if agent_type == "omp":
                         model_name = get_omp_default_model()
+                    # No session data: leave the override unset so the
+                    # R/D process-state heuristic below still decides. A
+                    # forced "idle" here made that fallback unreachable
+                    # (issue #44).
                     detail_text = "Ready for prompt"
-                    status_override = "idle"
 
                 if not model_name and agent_type == "omp":
                     model_name = get_omp_default_model()
