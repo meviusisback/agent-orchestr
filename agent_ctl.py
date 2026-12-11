@@ -3066,7 +3066,8 @@ def _agent_sessions_dir(agent_type: str) -> Optional[str]:
 # OpenCode keeps its session state in one SQLite database under its own data
 # root. The live TUI owns that DB and its WAL, so the collector only ever
 # reads: descriptor opened O_NOFOLLOW, connected through /proc/self/fd, with
-# PRAGMA query_only. Nothing here writes the DB or its -wal/-shm sidecars.
+# PRAGMA query_only. The reader never writes the DB, but SQLite's read-only WAL
+# connection can create the DB's -wal/-shm sidecars if they are missing.
 OPENCODE_DB_PATH = os.path.expanduser("~/.local/share/opencode/opencode.db")
 OPENCODE_DB_TABLE = "session_v2"
 # A session row belongs to a process only when it was touched no earlier than
@@ -3075,6 +3076,7 @@ OPENCODE_MATCH_SLACK_MS = 5_000
 OPENCODE_COMPLETED_WINDOW_MS = 30 * 60 * 1000
 OPENCODE_SESSION_LIMIT = 8
 OPENCODE_MAX_SESSION_LIMIT = 32
+OPENCODE_MODEL_MAX_CHARS = 80  # display cap for the card's model chip
 
 OPENCODE_SESSION_COLUMNS = (
     "id", "parent_id", "directory", "title", "model", "permission",
@@ -3088,29 +3090,58 @@ def opencode_session_ref(session_id: str) -> str:
     return f"opencode://{session_id}"
 
 
+def _opencode_confined_db_path(db_path: str) -> Optional[str]:
+    """Resolve the DB to a real path strictly inside the validated home.
+
+    `OPENCODE_DB_PATH` used to be an unchecked expanduser() result. A home
+    whose `.local/share/opencode` is a symlink, or a DB reached through an
+    untrusted ancestor, must not be read. confined_path() rejects the symlink,
+    the ancestor chain, `..` and any realpath outside the home; the descriptor
+    open in _opencode_open_db_fd() then re-checks the inode it actually reads.
+    """
+    own = os.getuid()
+    trusted_uids: Sequence[int] = (own, 0)
+    home = validated_home(own, trusted_uids)
+    if not home:
+        return None
+    try:
+        return confined_path(
+            db_path, [home], trust_root="/", ancestor_uids=trusted_uids,
+            uid=own, home=home)
+    except (ConfinedFileError, OSError, ValueError):
+        return None
+
+
 def _opencode_open_db_fd(db_path: str) -> Optional[int]:
     """Open OpenCode's DB read-only and return a verified descriptor.
 
     Validating a name and then reopening it is a swap window: a same-uid
-    writer can replace the file between the check and the read. Open once
-    with O_NOFOLLOW|O_NONBLOCK and check that same inode with fstat.
-    O_NONBLOCK is load-bearing: a FIFO planted at the path would otherwise
-    block sqlite3.connect() forever. A symlink, a non-regular file, a file
-    owned by another unprivileged user, or a group/world-writable file is
-    refused. The connection then uses /proc/self/fd/<fd>, so SQLite reads the
-    inode that was validated (and derives the live -wal/-shm from its
-    realpath, which is why the WAL is visible without writing it).
+    writer can replace the file between the check and the read. The name is
+    resolved through _opencode_confined_db_path() (validated home, no symlink,
+    trusted ancestor chain), then opened once with O_NOFOLLOW|O_NONBLOCK and
+    that same inode is checked with fstat. O_NONBLOCK is load-bearing: a FIFO
+    planted at the path would otherwise block sqlite3.connect() forever. A
+    symlink, a non-regular file, a hard-linked file, a file not owned by this
+    uid, or a group/world-writable file is refused. The connection then uses
+    /proc/self/fd/<fd>, so SQLite reads the inode that was validated. The
+    connection only reads rows, but SQLite's read-only WAL connection may
+    create the DB's -wal/-shm sidecars if they are absent.
     """
+    real = _opencode_confined_db_path(db_path)
+    if real is None:
+        return None
     try:
-        fd = os.open(db_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(real, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
     except (OSError, ValueError):
         return None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError("not a regular file")
-        if st.st_uid not in (os.getuid(), 0):
-            raise OSError("untrusted owner")
+        if st.st_uid != os.getuid():
+            raise OSError("not owned by this user")
+        if st.st_nlink != 1:
+            raise OSError("hard-linked file")
         if st.st_mode & 0o022:
             raise OSError("writable by group or other")
         return fd
@@ -3321,7 +3352,8 @@ def _opencode_model_name(row: Dict[str, Any]) -> str:
             model_id = ""
     elif isinstance(parsed, str):
         model_id = parsed
-    return redact_secrets(clean_model_name(model_id)) if model_id else ""
+    return (clean_user_prompt(clean_model_name(model_id))[:OPENCODE_MODEL_MAX_CHARS]
+            if model_id else "")
 
 
 def extract_opencode_task_from_session(

@@ -93,6 +93,11 @@ class TestOpenCodeSessionReader(unittest.TestCase):
         self.cwd = "/home/alberto/Work"
         self.now = int(time.time() * 1000)
         self.db = os.path.join(self.tmp.name, "opencode.db")
+        # The reader confines the DB to the validated home, so the fixture's
+        # scratch dir is the home for every read in this class.
+        home_env = mock.patch.dict(os.environ, {"HOME": self.tmp.name})
+        home_env.start()
+        self.addCleanup(home_env.stop)
 
     def test_reads_newest_session_skips_children_and_foreign_directories(self):
         _create_db(self.db, [
@@ -134,6 +139,62 @@ class TestOpenCodeSessionReader(unittest.TestCase):
         os.symlink(self.db, link)
         self.assertEqual(
             ac.read_opencode_session_rows(self.cwd, db_path=link), [])
+
+
+class TestOpenCodeSessionPathConfinement(unittest.TestCase):
+    """The DB path is resolved through validated_home()/confined_path()."""
+
+    CWD = "/home/alberto/Work"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = os.path.join(self.tmp.name, "home")
+        self.db = os.path.join(
+            self.home, ".local", "share", "opencode", "opencode.db")
+        os.makedirs(os.path.dirname(self.db), 0o700)
+        self.now = int(time.time() * 1000)
+        home_env = mock.patch.dict(os.environ, {"HOME": self.home})
+        home_env.start()
+        self.addCleanup(home_env.stop)
+
+    def test_valid_db_inside_the_validated_home_is_read(self):
+        _create_db(self.db, [_row("ses_ok", self.CWD, self.now)])
+        rows = ac.read_opencode_session_rows(self.CWD, db_path=self.db)
+        self.assertEqual([r["id"] for r in rows], ["ses_ok"])
+
+    def test_ancestor_symlink_outside_the_home_is_refused(self):
+        outside = os.path.join(self.tmp.name, "outside")
+        os.makedirs(outside, 0o700)
+        outside_db = os.path.join(outside, "opencode.db")
+        _create_db(outside_db, [_row("ses_outside", self.CWD, self.now)])
+        opencode_dir = os.path.dirname(self.db)
+        os.rmdir(opencode_dir)
+        os.symlink(outside, opencode_dir)
+        self.assertEqual(
+            ac.read_opencode_session_rows(self.CWD, db_path=self.db), [])
+
+    def test_hard_linked_db_is_refused(self):
+        _create_db(self.db, [_row("ses_hard", self.CWD, self.now)])
+        os.link(self.db, os.path.join(self.home, "second-name.db"))
+        self.assertEqual(
+            ac.read_opencode_session_rows(self.CWD, db_path=self.db), [])
+
+    def test_root_owned_db_is_refused(self):
+        if os.getuid() == 0:
+            self.skipTest("running as root: a root-owned fixture is ours")
+        _create_db(self.db, [_row("ses_root", self.CWD, self.now)])
+        real_fstat = os.fstat
+
+        def root_owned(fd):
+            info = real_fstat(fd)
+            fields = list(info)
+            fields[4] = 0
+            return os.stat_result(fields)
+
+        with mock.patch.object(ac.os, "fstat", side_effect=root_owned):
+            self.assertEqual(
+                ac.read_opencode_session_rows(self.CWD, db_path=self.db), [])
 
 
 class TestOpenCodeStatusMapping(unittest.TestCase):
@@ -238,7 +299,8 @@ class TestOpenCodeStandaloneStatus(unittest.TestCase):
 
         clients = [{"address": "0xabc", "class": "foot", "pid": 400,
                     "workspace": {"id": 1, "name": "1"}, "title": "opencode"}]
-        with mock.patch.object(ac, "OPENCODE_DB_PATH", self.db), \
+        with mock.patch.dict(os.environ, {"HOME": self.tmp.name}), \
+             mock.patch.object(ac, "OPENCODE_DB_PATH", self.db), \
              mock.patch.object(ac.glob, "glob",
                                side_effect=lambda pat: [f"/proc/{p}" for p in procs]
                                if pat == "/proc/[0-9]*" else _REAL_GLOB(pat)), \
@@ -269,6 +331,41 @@ class TestOpenCodeStandaloneStatus(unittest.TestCase):
         self.assertEqual(card["title"], "Fix the bug")
         self.assertEqual(card["model"], "deepseek-v4.1-flash")
         self.assertEqual(card["session_path"], "opencode://ses_busy")
+
+    # Panel.qml renders card["model"] in its model chip unconditionally
+    # (Panel.qml:830-844); privacyHidePrompts gates title/detail, not the chip,
+    # so the card value below is exactly what reaches the panel.
+    def test_model_control_bytes_are_cleaned_in_the_card(self):
+        hostile = "deep\u001b[31mseek\u0000-v4\u0007"
+        cards = self._scan(["opencode"], "S", [
+            _row("ses_ctl", self.CWD, self.now, title="Fix the bug",
+                 model=json.dumps({"id": hostile}),
+                 time_busy=self.now, time_idle=self.now - 60000),
+        ])
+        self.assertEqual(self._opencode_cards(cards)[0]["model"],
+                         "deepseek -v4")
+
+    def test_huge_key_shaped_model_is_capped_in_the_card(self):
+        # A JWT-shaped bearer key: redaction shortens its tail but the 100,000
+        # character header is untouched without the display cap.
+        token = "eyJ" + "a" * 100000 + "." + "b" * 12 + "." + "c" * 12
+        cards = self._scan(["opencode"], "S", [
+            _row("ses_jwt", self.CWD, self.now, title="Fix the bug",
+                 model=json.dumps({"id": token}),
+                 time_busy=self.now, time_idle=self.now - 60000),
+        ])
+        model = self._opencode_cards(cards)[0]["model"]
+        self.assertLessEqual(len(model), 80)
+        self.assertNotIn(token, model)
+
+    def test_huge_model_id_is_capped_in_the_card(self):
+        huge_id = "vendor/" + "m" * 100000
+        cards = self._scan(["opencode"], "S", [
+            _row("ses_huge", self.CWD, self.now, title="Fix the bug",
+                 model=json.dumps({"id": huge_id}),
+                 time_busy=self.now, time_idle=self.now - 60000),
+        ])
+        self.assertEqual(len(self._opencode_cards(cards)[0]["model"]), 80)
 
     def test_idle_session_makes_the_card_idle(self):
         cards = self._scan(["opencode"], "S", [
@@ -359,7 +456,8 @@ class TestOpenCodeServiceChild(unittest.TestCase):
 
         clients = [{"address": "0xabc", "class": "foot", "pid": 400,
                     "workspace": {"id": 1, "name": "1"}, "title": "opencode"}]
-        with mock.patch.object(ac, "OPENCODE_DB_PATH", db), \
+        with mock.patch.dict(os.environ, {"HOME": tmp.name}), \
+             mock.patch.object(ac, "OPENCODE_DB_PATH", db), \
              mock.patch.object(ac.glob, "glob",
                                side_effect=lambda pat: [f"/proc/{p}" for p in procs]
                                if pat == "/proc/[0-9]*" else _REAL_GLOB(pat)), \
