@@ -293,5 +293,90 @@ class TestOpenCodeStandaloneStatus(unittest.TestCase):
         self.assertEqual(sleeping[0]["status"], "idle")
 
 
+class TestOpenCodeServiceChild(unittest.TestCase):
+    """`opencode serve --service` is a helper, never a second card."""
+
+    CWD = "/home/alberto/Work"
+
+    def test_service_child_is_not_classified_or_killable(self):
+        service_argv = ["/home/u/.opencode/bin/opencode", "serve", "--service"]
+        service_cmd = " ".join(service_argv)
+        self.assertTrue(ac.is_opencode_service_process(service_cmd, service_argv))
+        self.assertIsNone(ac.classify_standalone_agent(service_cmd, service_argv))
+
+        # A prompt whose text is "serve --service" is ONE argv element, not
+        # the subcommand + flag; it must stay a normal TUI session.
+        prompt_argv = ["opencode", "--prompt", "serve --service"]
+        prompt_cmd = "opencode --prompt serve --service"
+        self.assertFalse(ac.is_opencode_service_process(prompt_cmd, prompt_argv))
+        self.assertEqual(
+            ac.classify_standalone_agent(prompt_cmd, prompt_argv), "opencode")
+
+        # A headless server without --service is not the helper shape.
+        self.assertFalse(ac.is_opencode_service_process("opencode serve", ["opencode", "serve"]))
+
+    def test_service_child_is_not_killable(self):
+        procs = {
+            500: {"pid": 500, "ppid": 400, "cmd": "opencode",
+                  "argv": ["opencode"], "cwd": self.CWD, "state": "S"},
+            501: {"pid": 501, "ppid": 500,
+                  "cmd": "opencode serve --service",
+                  "argv": ["opencode", "serve", "--service"],
+                  "cwd": self.CWD, "state": "S"},
+        }
+        with mock.patch.object(ac, "get_process_info",
+                               side_effect=lambda pid: procs[int(pid)]):
+            self.assertTrue(ac.is_valid_agent_process(500))
+            self.assertFalse(ac.is_valid_agent_process(501))
+
+    def test_service_child_produces_no_card_and_tui_produces_one(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = os.path.join(tmp.name, "opencode.db")
+        now = int(time.time() * 1000)
+        _create_db(db, [
+            _row("ses_busy", self.CWD, now, title="Fix the bug",
+                 time_busy=now, time_idle=now - 60000),
+        ])
+        procs = {
+            400: {"pid": 400, "ppid": 1, "cmd": "/usr/bin/foot",
+                  "argv": ["/usr/bin/foot"], "cwd": self.CWD, "state": "S"},
+            500: {"pid": 500, "ppid": 400, "cmd": "opencode",
+                  "argv": ["opencode"], "cwd": self.CWD, "state": "S"},
+            501: {"pid": 501, "ppid": 500,
+                  "cmd": "opencode serve --service",
+                  "argv": ["opencode", "serve", "--service"],
+                  "cwd": self.CWD, "state": "S"},
+        }
+
+        def ancestors(pid):
+            pid = int(pid)
+            if pid == 500:
+                return [procs[400]]
+            if pid == 501:
+                return [procs[500], procs[400]]
+            return []
+
+        clients = [{"address": "0xabc", "class": "foot", "pid": 400,
+                    "workspace": {"id": 1, "name": "1"}, "title": "opencode"}]
+        with mock.patch.object(ac, "OPENCODE_DB_PATH", db), \
+             mock.patch.object(ac.glob, "glob",
+                               side_effect=lambda pat: [f"/proc/{p}" for p in procs]
+                               if pat == "/proc/[0-9]*" else _REAL_GLOB(pat)), \
+             mock.patch.object(ac, "get_process_info", side_effect=lambda pid: procs[int(pid)]), \
+             mock.patch.object(ac, "get_process_ancestors", side_effect=ancestors), \
+             mock.patch.object(ac, "get_hypr_clients", return_value=clients), \
+             mock.patch.object(ac, "get_process_open_session", return_value=None), \
+             mock.patch.object(ac, "get_process_start_time",
+                               return_value=time.time() - 60), \
+             mock.patch.object(ac, "_proc_starttime", return_value=1234):
+            cards = ac.scan_standalone_agents([], set(), set())
+
+        opencode_cards = [c for c in cards if c["agent"] == "opencode"]
+        self.assertEqual(len(opencode_cards), 1, cards)
+        self.assertEqual(opencode_cards[0]["pid"], 500)
+        self.assertEqual(opencode_cards[0]["status"], "working")
+
+
 if __name__ == "__main__":
     unittest.main()

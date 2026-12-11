@@ -1938,6 +1938,31 @@ def resolve_agent_status(raw_status: str, status_override: Optional[str], title_
 CLAUDE_HELPER_SUBCOMMANDS = ("daemon", "bg-pty-host", "bg-spare")
 
 
+# OpenCode's TUI and its headless service child share argv[0] == "opencode".
+# The helper is exactly `opencode serve --service`: a literal verb in argv[1]
+# and the literal flag later. A prompt whose text happens to be "serve" or
+# "--service" is ONE argv element, and exact token matching keeps it a TUI
+# session. (Ref: issue #44 duplicate cards)
+OPENCODE_SERVICE_VERB = "serve"
+OPENCODE_SERVICE_FLAG = "--service"
+
+
+def is_opencode_service_process(cmd: str, argv: Optional[List[str]] = None) -> bool:
+    """True only for the headless `opencode serve --service` helper.
+
+    Matching is on exact argv tokens, never substrings: without argv,
+    cmd.split() is a best-effort approximation (the same tradeoff the Claude
+    helper filter accepts). Every other `opencode` invocation, including a
+    plain `opencode serve`, stays a card.
+    """
+    tokens = list(argv) if argv is not None else cmd.split()
+    if len(tokens) < 3 or os.path.basename(tokens[0]) != "opencode":
+        return False
+    if tokens[1] != OPENCODE_SERVICE_VERB:
+        return False
+    return OPENCODE_SERVICE_FLAG in tokens[2:]
+
+
 def is_claude_helper_process(cmd: str, argv: Optional[List[str]] = None) -> bool:
     """Heuristic: True for Claude Code internal helpers (daemon, bg-pty-host, bg-spare).
 
@@ -2833,6 +2858,10 @@ def is_valid_agent_process(pid: int) -> bool:
     tokens = cmd.split()
     first = os.path.basename(tokens[0]) if tokens else ""
     argv = info.get("argv")
+    # The OpenCode service child is a helper, not a session: it must not be
+    # killable as an agent (issue #44).
+    if first == "opencode" and is_opencode_service_process(cmd, argv):
+        return False
     if first == "grok" and not is_grok_helper_process(cmd, argv):
         return True
     if first in ("omp", "pi", "claude", "codex", "opencode", "cline", "cursor", "agy") and not is_claude_helper_process(cmd, argv):
@@ -7575,14 +7604,15 @@ def read_t3_agents(
             pass
 
 
-def classify_standalone_agent(cmd: str) -> Optional[str]:
+def classify_standalone_agent(cmd: str, argv: Optional[List[str]] = None) -> Optional[str]:
     """Agent type owned by a standalone process from its argv0.
 
     argv0 is the basename only: a mise install path such as
     `/home/alberto/.local/share/mise/installs/pi/latest/pi/pi` is Pi, and an
     `omp` directory anywhere in the parents must not change that. `pi` and
     `omp` are separate keys on purpose; collapsing them here is the original
-    OMP-label bug.
+    OMP-label bug. OpenCode's `serve --service` helper is not a session and
+    classifies as None (issue #44).
     """
     tokens = cmd.split()
     first = os.path.basename(tokens[0]) if tokens else ""
@@ -7596,6 +7626,8 @@ def classify_standalone_agent(cmd: str) -> Optional[str]:
     if first == "grok":
         return "grok"
     if first in ("claude", "codex", "opencode", "cline", "cursor"):
+        if first == "opencode" and is_opencode_service_process(cmd, argv):
+            return None
         return first
     if first in ("python", "python3") and is_hermes_cli_process(cmd):
         return "hermes"
@@ -7634,7 +7666,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
             )
 
             # Skip anything running inside Herdr, spawned as an internal background worker, or system usage script
-            if is_in_herdr or is_broker_child or is_claude_helper_process(cmd, info.get("argv")) or is_grok_helper_process(cmd, info.get("argv")) or "omarchy-agent-usage" in cmd or "__omp_worker" in cmd or "gateway run" in cmd or "zygote" in cmd or "agent_ctl.py" in cmd:
+            if is_in_herdr or is_broker_child or is_claude_helper_process(cmd, info.get("argv")) or is_grok_helper_process(cmd, info.get("argv")) or is_opencode_service_process(cmd, info.get("argv")) or "omarchy-agent-usage" in cmd or "__omp_worker" in cmd or "gateway run" in cmd or "zygote" in cmd or "agent_ctl.py" in cmd:
                 continue
 
             # Hermes CLI servers are local instance roots. They have no Hyprland
@@ -7731,7 +7763,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                 })
                 continue
 
-            agent_type = classify_standalone_agent(cmd)
+            agent_type = classify_standalone_agent(cmd, info.get("argv"))
 
             if agent_type:
                 cwd = info.get("cwd", "")
