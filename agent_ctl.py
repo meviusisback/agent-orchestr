@@ -3070,9 +3070,6 @@ def _agent_sessions_dir(agent_type: str) -> Optional[str]:
 # connection can create the DB's -wal/-shm sidecars if they are missing.
 OPENCODE_DB_PATH = os.path.expanduser("~/.local/share/opencode/opencode.db")
 OPENCODE_DB_TABLE = "session_v2"
-# A session row belongs to a process only when it was touched no earlier than
-# that process started, with a little slack for clock granularity.
-OPENCODE_MATCH_SLACK_MS = 5_000
 OPENCODE_COMPLETED_WINDOW_MS = 30 * 60 * 1000
 OPENCODE_SESSION_LIMIT = 8
 OPENCODE_MAX_SESSION_LIMIT = 32
@@ -3088,6 +3085,61 @@ OPENCODE_SESSION_COLUMNS = (
 def opencode_session_ref(session_id: str) -> str:
     """Stable card/session key for one OpenCode session row."""
     return f"opencode://{session_id}"
+
+
+# OpenCode options that consume the next argv token. Knowing which tokens
+# are values keeps a prompt that reads like a flag from becoming a binding.
+_OPENCODE_ARGV_VALUE_FLAGS = (
+    "--session", "-s", "--prompt", "-p", "--server", "--log-level",
+    "--completions",
+)
+
+
+def opencode_session_id_from_argv(argv: Optional[Sequence[str]]) -> Optional[str]:
+    """The session id this OpenCode process itself named, or None.
+
+    `session_v2` has no process column, and OpenCode writes nothing per-pid to
+    disk, so a directory's newest row is not identity: every TUI in that
+    directory can have written it, and which one gets it then depends only on
+    the order the scan reaches the processes. The one statement about identity
+    that belongs to a single process is its own command line, where
+    `--session <id>` / `-s <id>` names the session it was told to run (OpenCode
+    creates that id if it does not exist yet).
+
+    `--continue` / `-c` deliberately yields None: OpenCode resolves "the last
+    session for this directory" itself, so the id is a cwd-derived guess and
+    must never become a card binding.
+    """
+    if not argv or not isinstance(argv, (list, tuple)):
+        return None
+    found: Optional[str] = None
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if not isinstance(token, str):
+            index += 1
+            continue
+        if token == "--":
+            break
+        name, _, inline = token.partition("=")
+        if name in ("--session", "-s"):
+            if inline:
+                found = inline
+                index += 1
+                continue
+            if index + 1 < len(argv):
+                value = argv[index + 1]
+                if isinstance(value, str) and value:
+                    found = value
+                    index += 2
+                    continue
+            index += 1
+            continue
+        if name in _OPENCODE_ARGV_VALUE_FLAGS:
+            index += 2 if not inline else 1
+            continue
+        index += 1
+    return found
 
 
 def _opencode_confined_db_path(db_path: str) -> Optional[str]:
@@ -3200,8 +3252,9 @@ def read_opencode_session_rows(
 
     Child sessions (non-null `parent_id`) are work items inside a parent
     session, never a card of their own, so they are filtered in SQL and again
-    while reading. Rows older than `min_updated_ms` are excluded; that cutoff
-    is how a session gets attached to the process that started it. Any
+    while reading. Rows older than `min_updated_ms` are excluded; that filter
+    is a reader capability, not an identity rule: a card's session is bound
+    only by a session id the process itself names on its command line. Any
     failure -- missing, unreadable, non-SQLite, missing table/column, locked
     past the timeout -- yields no rows: the caller falls back to the process
     heuristic rather than crashing the collector.
@@ -3249,25 +3302,6 @@ def read_opencode_session_by_id(
     rows = _opencode_query(
         db_path if db_path is not None else OPENCODE_DB_PATH, sql, [session_id])
     return rows[0] if rows and rows[0].get("parent_id") is None else None
-
-
-def read_opencode_session_for_cwd(
-    directory: str,
-    db_path: Optional[str] = None,
-    min_updated_ms: Optional[int] = None,
-    claimed_sessions: Optional[Set[str]] = None,
-) -> Optional[Dict[str, Any]]:
-    """Newest unclaimed parent session for a directory, or None."""
-    claimed = claimed_sessions if claimed_sessions is not None else set()
-    for row in read_opencode_session_rows(
-            directory, db_path=db_path, min_updated_ms=min_updated_ms):
-        session_id = row.get("id")
-        if not session_id:
-            continue
-        if opencode_session_ref(session_id) in claimed:
-            continue
-        return row
-    return None
 
 
 def _opencode_timestamp(value: Any) -> Optional[int]:
@@ -3425,15 +3459,21 @@ def find_session_for_process(agent_type: str, pid: int, cwd: str, claimed_sessio
     """Find active or recent session file strictly belonging to this specific process."""
     if agent_type == "opencode":
         # OpenCode has no transcript path to open: its session lives in its
-        # own DB. Attach the newest parent session for this cwd that was
-        # touched at/after the process started; that cutoff keeps a session
-        # from an earlier TUI in the same directory from being borrowed.
-        p_start = get_process_start_time(pid)
-        min_updated_ms = (
-            int(p_start * 1000) - OPENCODE_MATCH_SLACK_MS if p_start > 0 else None)
-        row = read_opencode_session_for_cwd(
-            cwd, min_updated_ms=min_updated_ms, claimed_sessions=claimed_sessions)
-        return opencode_session_ref(row["id"]) if row and row.get("id") else None
+        # own DB, which has no process column. Attach a session only when this
+        # process itself named it on its command line and that id still names
+        # a parent row. A plain `opencode` TUI (or `--continue`) proves
+        # nothing, so it is left unbound: the caller shows "Session unknown"
+        # and withholds Stop instead of borrowing a neighbour's session. The
+        # claim set is not consulted here because identity no longer comes
+        # from a first-come-first-served guess: two processes that both name
+        # the same id are both truthfully running that session.
+        session_id = opencode_session_id_from_argv(argv)
+        if not session_id:
+            return None
+        row = read_opencode_session_by_id(session_id)
+        if not row:
+            return None
+        return opencode_session_ref(session_id)
 
     if agent_type == "grok":
         # 1. The live roster is authoritative: it is keyed by the session's own
@@ -7923,7 +7963,15 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                     # R/D process-state heuristic below still decides. A
                     # forced "idle" here made that fallback unreachable
                     # (issue #44).
-                    detail_text = "Ready for prompt"
+                    if agent_type == "opencode":
+                        # Nothing this process wrote proves which OpenCode
+                        # session it runs, so no row is borrowed. The card says
+                        # so, and it loses Stop below: a refused binding must
+                        # never invite a stranger's kill.
+                        detail_text = ("Session unknown · this process named "
+                                       "no session")
+                    else:
+                        detail_text = "Ready for prompt"
 
                 if not model_name and agent_type == "omp":
                     model_name = get_omp_default_model()
@@ -7973,7 +8021,7 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                     })
                     continue
 
-                target_bucket.append({
+                card = {
                     "pane_id": pane_id,
                     "kill_id": pane_id,
                     "pid": pid,
@@ -7997,7 +8045,13 @@ def scan_standalone_agents(herdr_server_pids: List[int], seen_cwds: Set[str], cl
                     "model": model_name or "",
                     "session_path": session_path or "",
                     "has_question": has_question,
-                })
+                }
+                if agent_type == "opencode" and not session_path:
+                    # No proven session: the card shows an unknown state and
+                    # Panel.qml hides the ✕, so a card that cannot say which
+                    # session it is cannot stop a session it does not own.
+                    card["can_control"] = False
+                target_bucket.append(card)
         except Exception:
             continue
 
