@@ -75,5 +75,19 @@
     "find": "            elif current != starttime:\n                reason = \"identity-mismatch\"\n",
     "replace": "            elif False:\n                reason = \"identity-mismatch\"\n",
     "test": "tests.test_kill_target_identity.ChildrenOfVerifiedPid.test_reused_child_pid_is_not_signalled"
+  },
+  {
+    "name": "OpenCode binds only the session its own argv names, never the directory's newest row",
+    "file": "agent_ctl.py",
+    "find": "        session_id = opencode_session_id_from_argv(argv)\n        if not session_id:\n            return None\n",
+    "replace": "        session_id = opencode_session_id_from_argv(argv)\n        if True:\n            _rows = read_opencode_session_rows(\n                cwd,\n                min_updated_ms=(int(get_process_start_time(pid) * 1000) - 5000\n                                if get_process_start_time(pid) > 0 else None))\n            for _row in _rows:\n                if opencode_session_ref(_row.get(\"id\") or \"\") not in claimed_sessions:\n                    return opencode_session_ref(_row[\"id\"]) if _row.get(\"id\") else None\n            return None\n",
+    "test": "tests.test_opencode_sessions.TestOpenCodeSessionIdentity.test_two_sessions_same_cwd_one_claimed_no_order_dependent_adoption"
+  },
+  {
+    "name": "a refused OpenCode binding withholds the Stop control",
+    "file": "agent_ctl.py",
+    "find": "                if agent_type == \"opencode\" and not session_path:\n                    # No proven session: the card shows an unknown state and\n",
+    "replace": "                if False:\n                    # No proven session: the card shows an unknown state and\n",
+    "test": "tests.test_opencode_sessions.TestOpenCodeSessionIdentity.test_unnamed_tui_is_refused_and_carries_no_stop_control"
   }
 ]

@@ -319,7 +319,7 @@ class TestOpenCodeStandaloneStatus(unittest.TestCase):
     def test_busy_session_makes_the_card_working(self):
         model = json.dumps({"id": "deepseek-v4.1-flash",
                             "providerID": "opencode-go", "variant": "high"})
-        cards = self._scan(["opencode"], "S", [
+        cards = self._scan(["opencode", "--session", "ses_busy"], "S", [
             _row("ses_busy", self.CWD, self.now, title="Fix the bug",
                  model=model, time_busy=self.now, time_idle=self.now - 60000),
         ])
@@ -337,7 +337,7 @@ class TestOpenCodeStandaloneStatus(unittest.TestCase):
     # so the card value below is exactly what reaches the panel.
     def test_model_control_bytes_are_cleaned_in_the_card(self):
         hostile = "deep\u001b[31mseek\u0000-v4\u0007"
-        cards = self._scan(["opencode"], "S", [
+        cards = self._scan(["opencode", "--session", "ses_ctl"], "S", [
             _row("ses_ctl", self.CWD, self.now, title="Fix the bug",
                  model=json.dumps({"id": hostile}),
                  time_busy=self.now, time_idle=self.now - 60000),
@@ -349,7 +349,7 @@ class TestOpenCodeStandaloneStatus(unittest.TestCase):
         # A JWT-shaped bearer key: redaction shortens its tail but the 100,000
         # character header is untouched without the display cap.
         token = "eyJ" + "a" * 100000 + "." + "b" * 12 + "." + "c" * 12
-        cards = self._scan(["opencode"], "S", [
+        cards = self._scan(["opencode", "--session", "ses_jwt"], "S", [
             _row("ses_jwt", self.CWD, self.now, title="Fix the bug",
                  model=json.dumps({"id": token}),
                  time_busy=self.now, time_idle=self.now - 60000),
@@ -360,7 +360,7 @@ class TestOpenCodeStandaloneStatus(unittest.TestCase):
 
     def test_huge_model_id_is_capped_in_the_card(self):
         huge_id = "vendor/" + "m" * 100000
-        cards = self._scan(["opencode"], "S", [
+        cards = self._scan(["opencode", "--session", "ses_huge"], "S", [
             _row("ses_huge", self.CWD, self.now, title="Fix the bug",
                  model=json.dumps({"id": huge_id}),
                  time_busy=self.now, time_idle=self.now - 60000),
@@ -368,7 +368,7 @@ class TestOpenCodeStandaloneStatus(unittest.TestCase):
         self.assertEqual(len(self._opencode_cards(cards)[0]["model"]), 80)
 
     def test_idle_session_makes_the_card_idle(self):
-        cards = self._scan(["opencode"], "S", [
+        cards = self._scan(["opencode", "--session", "ses_idle"], "S", [
             _row("ses_idle", self.CWD, self.now - 3600000, title="Read the docs",
                  time_busy=self.now - 7200000, time_idle=self.now - 3600000,
                  idle_outcome="succeeded"),
@@ -438,8 +438,9 @@ class TestOpenCodeServiceChild(unittest.TestCase):
         procs = {
             400: {"pid": 400, "ppid": 1, "cmd": "/usr/bin/foot",
                   "argv": ["/usr/bin/foot"], "cwd": self.CWD, "state": "S"},
-            500: {"pid": 500, "ppid": 400, "cmd": "opencode",
-                  "argv": ["opencode"], "cwd": self.CWD, "state": "S"},
+            500: {"pid": 500, "ppid": 400, "cmd": "opencode --session ses_busy",
+                  "argv": ["opencode", "--session", "ses_busy"],
+                  "cwd": self.CWD, "state": "S"},
             501: {"pid": 501, "ppid": 500,
                   "cmd": "opencode serve --service",
                   "argv": ["opencode", "serve", "--service"],
@@ -474,6 +475,145 @@ class TestOpenCodeServiceChild(unittest.TestCase):
         self.assertEqual(len(opencode_cards), 1, cards)
         self.assertEqual(opencode_cards[0]["pid"], 500)
         self.assertEqual(opencode_cards[0]["status"], "working")
+
+
+class TestOpenCodeSessionIdentity(unittest.TestCase):
+    """Two TUIs in one directory must never wear each other's session.
+
+    HANCORE Medium at d958e0d: the old matcher attached "the newest parent
+    session for this cwd touched at or after the process started", so the
+    first process the scan reached took the newest row no matter which process
+    wrote it, and reversing the scan swapped the pairing. Identity now comes
+    only from a session id the process itself named on its command line; a TUI
+    that named none is refused, reads "Session unknown", and carries no Stop
+    control (Panel.qml:895/916), so a mislabelled card cannot stop an unrelated
+    session.
+    """
+
+    CWD = "/home/alberto/Work"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "opencode.db")
+        self.now = int(time.time() * 1000)
+        home_env = mock.patch.dict(os.environ, {"HOME": self.tmp.name})
+        home_env.start()
+        self.addCleanup(home_env.stop)
+
+    def _scan(self, order, argv_by_pid, rows):
+        """Run the standalone scan over exactly `order` and return the cards.
+
+        Process start times are fixed 60 s before `now`, so the old
+        cwd+recency cutoff made BOTH rows eligible for BOTH processes: the
+        pairing was decided by scan order alone.
+        """
+        procs = {
+            400: {"pid": 400, "ppid": 1, "cmd": "/usr/bin/foot",
+                  "argv": ["/usr/bin/foot"], "cwd": self.CWD, "state": "S"},
+            401: {"pid": 401, "ppid": 1, "cmd": "/usr/bin/foot",
+                  "argv": ["/usr/bin/foot"], "cwd": self.CWD, "state": "S"},
+        }
+        parent_of = {}
+        for raw_pid, argv in argv_by_pid.items():
+            pid = int(raw_pid)
+            parent = 400 if pid == 500 else 401
+            parent_of[pid] = parent
+            procs[pid] = {"pid": pid, "ppid": parent, "cmd": " ".join(argv),
+                          "argv": list(argv), "cwd": self.CWD, "state": "S"}
+        _create_db(self.db, rows)
+
+        def ancestors(pid):
+            parent = parent_of.get(int(pid))
+            return [procs[parent]] if parent else []
+
+        clients = [
+            {"address": "0xaaa", "class": "foot", "pid": 400,
+             "workspace": {"id": 1, "name": "1"}, "title": "opencode one"},
+            {"address": "0xbbb", "class": "foot", "pid": 401,
+             "workspace": {"id": 1, "name": "1"}, "title": "opencode two"},
+        ]
+        claimed = set()
+        with mock.patch.object(ac, "OPENCODE_DB_PATH", self.db), \
+             mock.patch.object(ac.glob, "glob",
+                               side_effect=lambda pat: [f"/proc/{pid}" for pid in order]
+                               if pat == "/proc/[0-9]*" else _REAL_GLOB(pat)), \
+             mock.patch.object(ac, "get_process_info", side_effect=lambda pid: procs[int(pid)]), \
+             mock.patch.object(ac, "get_process_ancestors", side_effect=ancestors), \
+             mock.patch.object(ac, "get_hypr_clients", return_value=clients), \
+             mock.patch.object(ac, "get_process_open_session", return_value=None), \
+             mock.patch.object(ac, "get_process_start_time", return_value=time.time() - 60), \
+             mock.patch.object(ac, "_proc_starttime", return_value=1234):
+            cards = ac.scan_standalone_agents([], set(), claimed)
+        return [c for c in cards if c["agent"] == "opencode"], claimed
+
+    def _pairing(self, order, argv_by_pid, rows):
+        cards, claimed = self._scan(order, argv_by_pid, rows)
+        return {c["pid"]: c["session_path"] for c in cards}, claimed
+
+    def test_two_sessions_same_cwd_one_claimed_no_order_dependent_adoption(self):
+        rows = [
+            _row("ses_old", self.CWD, self.now - 30000, title="older session"),
+            _row("ses_new", self.CWD, self.now - 10000, title="newer session"),
+        ]
+        argv_by_pid = {
+            500: ["opencode", "--session", "ses_old"],
+            501: ["opencode", "--session", "ses_new"],
+        }
+        expected = {500: "opencode://ses_old", 501: "opencode://ses_new"}
+        forward, claimed_forward = self._pairing(
+            [400, 401, 500, 501], argv_by_pid, rows)
+        reverse, claimed_reverse = self._pairing(
+            [400, 401, 501, 500], argv_by_pid, rows)
+        # Each session is claimed once, by the process that named it.
+        self.assertEqual(claimed_forward, set(expected.values()))
+        self.assertEqual(claimed_reverse, set(expected.values()))
+        self.assertEqual(forward, expected)
+        self.assertEqual(
+            reverse, expected,
+            "scan order must not decide which process owns which session")
+
+    def test_unnamed_tui_is_refused_and_carries_no_stop_control(self):
+        rows = [_row("ses_neighbour", self.CWD, self.now - 10000,
+                     title="not this process's session")]
+        cards, claimed = self._scan([400, 500], {500: ["opencode"]}, rows)
+        self.assertEqual(len(cards), 1, cards)
+        card = cards[0]
+        self.assertEqual(card["session_path"], "")
+        self.assertEqual(card["detail"],
+                         "Session unknown \u00b7 this process named no session")
+        self.assertIs(card.get("can_control"), False,
+                      "a refused binding must hide the \u2715 (Panel.qml:895/916)")
+        self.assertEqual(claimed, set())
+
+    def test_continue_is_not_identity_and_is_refused(self):
+        rows = [_row("ses_last", self.CWD, self.now - 10000)]
+        cards, claimed = self._scan(
+            [400, 500], {500: ["opencode", "--continue"]}, rows)
+        self.assertEqual(cards[0]["session_path"], "")
+        self.assertIs(cards[0].get("can_control"), False)
+        self.assertEqual(claimed, set())
+
+    def test_named_session_missing_from_the_db_is_refused(self):
+        rows = [_row("ses_other", self.CWD, self.now - 10000)]
+        cards, _claimed = self._scan(
+            [400, 500], {500: ["opencode", "--session", "ses_absent"]}, rows)
+        self.assertEqual(cards[0]["session_path"], "")
+        self.assertIs(cards[0].get("can_control"), False)
+
+    def test_session_id_is_parsed_only_from_the_process_own_argv(self):
+        parse = ac.opencode_session_id_from_argv
+        self.assertEqual(parse(["opencode", "--session", "ses_a"]), "ses_a")
+        self.assertEqual(parse(["opencode", "-s", "ses_a"]), "ses_a")
+        self.assertEqual(parse(["opencode", "--session=ses_a"]), "ses_a")
+        self.assertEqual(parse(["opencode", "run", "-s", "ses_a", "hi"]), "ses_a")
+        self.assertIsNone(parse(["opencode"]))
+        self.assertIsNone(parse(["opencode", "-c"]))
+        self.assertIsNone(parse(["opencode", "--continue"]))
+        # A prompt that reads like a flag is one argv element, not a binding.
+        self.assertIsNone(parse(["opencode", "-p", "--session ses_x"]))
+        self.assertIsNone(parse(["opencode", "--prompt", "-s ses_x"]))
+        self.assertIsNone(parse(None))
 
 
 if __name__ == "__main__":
