@@ -22,7 +22,7 @@ When several AI coding agents work at once — across terminals, Herdr panes and
 - **Visual status bar display** — `Icon` mode (orchestrator glyph with an activity badge that pulses while agents work), `Status` mode (real-time ticker of active tasks), `Compact` mode (live counts like `4 ag · 1 busy`, `3 done`). The bar's base ink — glyph, badge and ticker words — takes the colour the bar resolves for its own surface instead of the theme foreground, so it stays legible on a light bar as well as a dark one. State colours stay semantic: waiting and working draw in the theme's `warning` and `accent`, the count on a tinted badge in the theme background, and the popup keeps the theme foreground on its own surface.
 - **Interactive popup panel** — smart filter tabs (`All`, `Working`, `Waiting`, `Done`, `Idle`); rich cards with model tags, latest human prompt, real-time tool execution, repo/working-directory breadcrumbs and session indicators; terminate agent processes or close Herdr panes from card buttons.
 - **Privacy first** — automatic redaction of API keys and tokens in prompts, detail lines and error text (terminal and tab titles are shown exactly as the terminal sets them); optional `privacyHidePrompts` hides all task text in bar and cards (counts, status, repo and workspace only) for screen sharing.
-- **Adaptive polling** — 2 s refresh while the popup is open, 3 s while agents are working, and your configured interval (never below 3 s) when everything is idle.
+- **Adaptive polling** — 2 s refresh while the popup is open, 5 s while agents are working or waiting in the background, and at least 15 s when everything is idle (or your configured `refreshIntervalSec` if higher).
 
 ## Install
 
@@ -86,7 +86,7 @@ The plugin binds the shell's `warning` palette role, which only exists from **Om
 | Key | Default | Description |
 |---|---|---|
 | `barDisplay` | `"Icon"` | `"Icon"`, `"Status"` or `"Compact"` |
-| `refreshIntervalSec` | `3` | Polling frequency in seconds |
+| `refreshIntervalSec` | `3` | Polling frequency in seconds (idle polling with the popup closed never goes below 15 s) |
 | `showIdleInBar` | `false` | Badge count when all agents are idle |
 | `maxTaskLength` | `45` | Max characters of the bar status ticker |
 | `privacyHidePrompts` | `false` | Hide agent task/prompt text in bar and cards (counts, status, repo, workspace only) |

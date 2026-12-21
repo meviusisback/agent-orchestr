@@ -243,12 +243,14 @@ Panel {
     root.close()
   }
 
-  // Periodic status poll with fast live updates when popup is open or agents are active
+  // Periodic status poll: fast while the popup is open, slower while agents are
+  // active in the background, and a 15 s floor when idle with the popup closed
+  // so an idle widget spawns far fewer collector processes.
   Timer {
     interval: {
       if (root.opened) return 2000
-      if (root.summary.working > 0 || root.summary.waiting > 0) return 3000
-      return Math.max(3000, root.refreshIntervalSec * 1000)
+      if (root.summary.working > 0 || root.summary.waiting > 0) return 5000
+      return Math.max(15000, root.refreshIntervalSec * 1000)
     }
     running: true
     repeat: true

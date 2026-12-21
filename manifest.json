@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "meviusisback.agent-orchestr",
   "name": "Agent Orchestrator",
-  "version": "1.1.23",
+  "version": "1.1.24",
   "author": "meviusisback",
   "license": "MIT",
   "description": "Live monitor and workspace orchestrator for AI coding agents (Herdr, T3 Code, Orca, OMP, Hermes, remote Hermes peers, Claude, Codex, OpenCode, Agy, Grok) and local terminal windows in the Omarchy bar. Requires Omarchy 4.6.0 or newer.",
@@ -38,7 +38,7 @@
         "max": 60,
         "step": 1,
         "defaultValue": 3,
-        "description": "How frequently the widget polls for agent status updates."
+        "description": "How frequently the widget polls for agent status updates when the popup is closed and no agent is working. Idle polling never goes below 15 seconds; with the popup open it polls every 2 seconds, and every 5 seconds while agents are active."
       },
       {
         "key": "barDisplay",
