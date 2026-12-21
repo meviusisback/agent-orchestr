@@ -73,7 +73,7 @@ Still false, now for a different reason: nothing reads `agent-sessions/` or
 
 | Layer | What happens | File:line |
 |---|---|---|
-| Panel poll | Fires every **2 s when the popup is open**, **3 s when any agent is working/waiting**, otherwise `max(3 s, refreshIntervalSec)` | `Panel.qml:229-238` |
+| Panel poll | Fires every **2 s when the popup is open**, **5 s when any agent is working/waiting**, otherwise `max(15 s, refreshIntervalSec)` | `Panel.qml` polling Timer |
 | Panel fetch | `fetchStatus()` sets `fetchProc.running`; each poll starts a **fresh collector process** | `Panel.qml:196-201`, `Panel.qml:270` |
 | CLI entry | `status`/`fetch` runs `fetch_all_agents()` and prints one JSON snapshot | `agent_ctl.py:9516-9528` |
 | Tick | Publishes one 15 s deadline: the panel's 18 s watchdog minus a 3 s margin | `agent_ctl.py:4174-4179`, `agent_ctl.py:7731` |
